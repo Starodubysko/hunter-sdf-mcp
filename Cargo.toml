@@ -1,0 +1,32 @@
+[package]
+name = "hunter-mcp"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "CLI and stdio MCP server for Snowdrop .sdftoc/.sdfdata archives (inspect, search, extract, export)"
+repository = "https://github.com/Starodubysko/hunter-sdf-mcp"
+readme = "README.md"
+keywords = ["mcp", "snowdrop", "sdftoc", "archive", "cli"]
+categories = ["command-line-utilities", "development-tools", "parser-implementations"]
+autobins = false
+
+[lib]
+name = "hunter_mcp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hunter-mcp"
+path = "src/main.rs"
+
+[dependencies]
+aes = "0.8"
+des = "0.8"
+flate2 = "1"
+png = "0.18"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[profile.release]
+strip = true

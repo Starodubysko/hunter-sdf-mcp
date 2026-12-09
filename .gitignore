@@ -1,0 +1,9 @@
+/target/
+/dist/
+*.bak
+*.hmci
+*.tmp
+hunter-keys.json
+oo2core_*.dll
+.DS_Store
+Thumbs.db
