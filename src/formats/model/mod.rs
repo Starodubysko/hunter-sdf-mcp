@@ -6,10 +6,15 @@ use serde::Serialize;
 
 use super::{hex_preview, FormatError};
 
+mod math;
+use math::{
+    decompose_matrix_trs_raw, encode_base64, mat4_invert_affine, mat4_mul_row,
+    swizzle_bind_matrix, MAT4_IDENTITY, NORM_EPS,
+};
+
 const MAGIC_MMB: [u8; 3] = *b"MMB";
 const POS_I16_SCALE: f32 = 1.0 / 32767.0;
 const UV_I16_DIV: f32 = 32767.0;
-const NORM_EPS: f32 = 1.1920929e-7;
 
 /// Axis-aligned 3D bounding box in swizzled `(+Z, -X, +Y)` coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -590,7 +595,12 @@ pub fn parse_model(data: &[u8]) -> Result<DecodedModel, FormatError> {
         (0, h, bc)
     };
 
-    let (bones, world_matrices, head_bone_name) = parse_bones(&mut rd, bone_count)?;
+    let parsed_bones = parse_bones(&mut rd, bone_count)?;
+    let (bones, world_matrices, head_bone_name) = (
+        parsed_bones.bones,
+        parsed_bones.world_matrices,
+        parsed_bones.head_name,
+    );
     let mesh_count = rd.read_u32("MMB mesh_count")? as usize;
     rd.ensure_remaining(mesh_count.saturating_mul(32), "MMB mesh table")?;
     let mut raw_meshes = Vec::with_capacity(mesh_count);
@@ -678,7 +688,7 @@ pub fn export_obj(model: &DecodedModel) -> String {
             }
         }
 
-        for tri in mesh.indices.chunks_exact(3) {
+        for tri in mesh.indices.as_chunks::<3>().0 {
             let [i0, i1, i2] = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
             if i0 >= mesh.positions.len() || i1 >= mesh.positions.len() || i2 >= mesh.positions.len() {
                 continue;
@@ -738,7 +748,7 @@ pub fn export_gltf_embedded(model: &DecodedModel) -> Result<String, FormatError>
                         kind: &str,
                         bounds: Option<BoundingBox3>|
      -> usize {
-        while bin.len() % 4 != 0 {
+        while !bin.len().is_multiple_of(4) {
             bin.push(0);
         }
         let byte_offset = bin.len();
@@ -764,6 +774,7 @@ pub fn export_gltf_embedded(model: &DecodedModel) -> Result<String, FormatError>
     };
 
     // Emit skeleton joint nodes first so skin joints reference indices 0..bone_count.
+    validate_bone_hierarchy(&model.metadata.bones)?;
     let bone_count = model.metadata.bones.len();
     let mut children_map: Vec<Vec<usize>> = vec![Vec::new(); bone_count];
     for bone in &model.metadata.bones {
@@ -812,6 +823,19 @@ pub fn export_gltf_embedded(model: &DecodedModel) -> Result<String, FormatError>
             continue;
         }
         let vcount = mesh.positions.len();
+        if !mesh.indices.len().is_multiple_of(3) {
+            return Err(FormatError::InvalidData(format!(
+                "MMB mesh '{}' index count {} is not a multiple of 3",
+                mesh.name(),
+                mesh.indices.len()
+            )));
+        }
+        if let Some(&bad_idx) = mesh.indices.iter().find(|&&i| (i as usize) >= vcount) {
+            return Err(FormatError::InvalidData(format!(
+                "MMB mesh '{}' index {bad_idx} out of range for {vcount} vertices",
+                mesh.name()
+            )));
+        }
         let mut attributes = serde_json::Map::new();
 
         let pos_bytes: Vec<u8> = mesh.positions.iter().flat_map(|p| p.iter().flat_map(|f| f.to_le_bytes())).collect();
@@ -888,38 +912,67 @@ pub fn export_gltf_embedded(model: &DecodedModel) -> Result<String, FormatError>
         scene_roots.push(node_idx);
     }
 
-    let uri = format!(
-        "data:application/octet-stream;base64,{}",
-        encode_base64(&bin)
-    );
-    let mut doc = serde_json::json!({
-        "asset": {
+    let scene_obj = if scene_roots.is_empty() {
+        serde_json::json!({})
+    } else {
+        serde_json::json!({ "nodes": scene_roots })
+    };
+    let mut doc = serde_json::Map::new();
+    doc.insert(
+        "asset".to_string(),
+        serde_json::json!({
             "version": "2.0",
             "generator": "hunter-mcp"
-        },
-        "scene": 0,
-        "scenes": [{
-            "nodes": scene_roots
-        }],
-        "nodes": nodes,
-        "meshes": gltf_meshes,
-        "accessors": accessors,
-        "bufferViews": buffer_views,
-        "buffers": [{
-            "byteLength": bin.len(),
-            "uri": uri
-        }]
-    });
-    if !skins.is_empty() {
-        doc["skins"] = serde_json::json!(skins);
+        }),
+    );
+    doc.insert("scene".to_string(), serde_json::json!(0));
+    doc.insert("scenes".to_string(), serde_json::json!([scene_obj]));
+    if !nodes.is_empty() {
+        doc.insert("nodes".to_string(), serde_json::json!(nodes));
     }
-    Ok(serde_json::to_string_pretty(&doc)?)
+    if !gltf_meshes.is_empty() {
+        doc.insert("meshes".to_string(), serde_json::json!(gltf_meshes));
+    }
+    if !accessors.is_empty() {
+        doc.insert("accessors".to_string(), serde_json::json!(accessors));
+    }
+    if !buffer_views.is_empty() {
+        doc.insert("bufferViews".to_string(), serde_json::json!(buffer_views));
+    }
+    if !bin.is_empty() {
+        let uri = format!(
+            "data:application/octet-stream;base64,{}",
+            encode_base64(&bin)
+        );
+        doc.insert(
+            "buffers".to_string(),
+            serde_json::json!([{
+                "byteLength": bin.len(),
+                "uri": uri
+            }]),
+        );
+    }
+    if !skins.is_empty() {
+        doc.insert("skins".to_string(), serde_json::json!(skins));
+    }
+    Ok(serde_json::to_string_pretty(&serde_json::Value::Object(doc))?)
 }
 
-fn parse_bones(
-    rd: &mut Reader<'_>,
-    bone_count: usize,
-) -> Result<(Vec<BoneInfo>, Vec<[f32; 16]>, Option<String>), FormatError> {
+struct RawBone {
+    index: usize,
+    name: String,
+    parent_index: Option<usize>,
+    raw_parent_index: i16,
+    transform: BoneTransform,
+}
+
+struct ParsedBones {
+    bones: Vec<BoneInfo>,
+    world_matrices: Vec<[f32; 16]>,
+    head_name: Option<String>,
+}
+
+fn parse_bones(rd: &mut Reader<'_>, bone_count: usize) -> Result<ParsedBones, FormatError> {
     rd.ensure_remaining(bone_count.saturating_mul(68), "MMB bone table")?;
     let mut raw_bones = Vec::with_capacity(bone_count);
     for idx in 0..bone_count {
@@ -936,25 +989,28 @@ fn parse_bones(
         } else {
             None
         };
-        raw_bones.push((idx, name, parent_index, raw_parent, transform));
+        raw_bones.push(RawBone {
+            index: idx,
+            name,
+            parent_index,
+            raw_parent_index: raw_parent,
+            transform,
+        });
     }
 
     let mut world_matrices = vec![MAT4_IDENTITY; bone_count];
-    let mut state = vec![0u8; bone_count];
-    for i in 0..bone_count {
-        resolve_world_matrix(i, &raw_bones, &mut world_matrices, &mut state);
-    }
+    resolve_world_matrices_iterative(&raw_bones, &mut world_matrices)?;
 
     let head_idx = detect_head_bone(&raw_bones);
     let head_pos = head_idx.map(|hi| {
         let wm = &world_matrices[hi];
         [wm[12], wm[13], wm[14]]
     });
-    let head_name = head_idx.map(|hi| raw_bones[hi].1.clone());
+    let head_name = head_idx.map(|hi| raw_bones[hi].name.clone());
 
     let mut bones = Vec::with_capacity(bone_count);
-    for (idx, name, parent_index, raw_parent_index, transform) in raw_bones {
-        let wm = &world_matrices[idx];
+    for rb in raw_bones {
+        let wm = &world_matrices[rb.index];
         let world_position = [wm[12], wm[13], wm[14]];
         let head_relative_offset = head_pos.map(|hp| {
             [
@@ -964,49 +1020,85 @@ fn parse_bones(
             ]
         });
         bones.push(BoneInfo {
-            index: idx,
-            name,
-            parent_index,
-            raw_parent_index,
-            transform,
+            index: rb.index,
+            name: rb.name,
+            parent_index: rb.parent_index,
+            raw_parent_index: rb.raw_parent_index,
+            transform: rb.transform,
             world_position,
             head_relative_offset,
         });
     }
 
-    Ok((bones, world_matrices, head_name))
+    Ok(ParsedBones {
+        bones,
+        world_matrices,
+        head_name,
+    })
 }
 
-fn resolve_world_matrix(
-    idx: usize,
-    bones: &[(usize, String, Option<usize>, i16, BoneTransform)],
-    worlds: &mut [[f32; 16]],
-    state: &mut [u8],
-) {
+fn bone_topo_order(
+    bone_count: usize,
+    parent_of: impl Fn(usize) -> Option<usize>,
+) -> Result<Vec<usize>, FormatError> {
     // State: 0 = unvisited, 1 = visiting (cycle guard), 2 = resolved.
-    if state[idx] != 0 {
-        return;
-    }
-    state[idx] = 1;
-    let local = bones[idx].4.bind_matrix;
-    if let Some(parent) = bones[idx].2 {
-        if parent != idx && state[parent] != 1 {
-            resolve_world_matrix(parent, bones, worlds, state);
-            worlds[idx] = mat4_mul_row(&local, &worlds[parent]);
+    let mut state = vec![0u8; bone_count];
+    let mut chain = Vec::new();
+    let mut order = Vec::with_capacity(bone_count);
+    for start in 0..bone_count {
+        if state[start] != 0 {
+            continue;
+        }
+        let mut cur = start;
+        loop {
+            match state[cur] {
+                2 => break,
+                1 => {
+                    return Err(FormatError::InvalidData(format!(
+                        "MMB skeleton contains cyclic parent hierarchy involving bone {cur}"
+                    )));
+                }
+                _ => {
+                    state[cur] = 1;
+                    chain.push(cur);
+                    match parent_of(cur) {
+                        Some(parent) if parent < bone_count => cur = parent,
+                        _ => break,
+                    }
+                }
+            }
+        }
+        while let Some(idx) = chain.pop() {
             state[idx] = 2;
-            return;
+            order.push(idx);
         }
     }
-    worlds[idx] = local;
-    state[idx] = 2;
+    Ok(order)
 }
 
-fn detect_head_bone(
-    bones: &[(usize, String, Option<usize>, i16, BoneTransform)],
-) -> Option<usize> {
+fn resolve_world_matrices_iterative(
+    bones: &[RawBone],
+    worlds: &mut [[f32; 16]],
+) -> Result<(), FormatError> {
+    for idx in bone_topo_order(bones.len(), |i| bones[i].parent_index)? {
+        let local = bones[idx].transform.bind_matrix;
+        worlds[idx] = match bones[idx].parent_index {
+            Some(parent) => mat4_mul_row(&local, &worlds[parent]),
+            None => local,
+        };
+    }
+    Ok(())
+}
+
+fn validate_bone_hierarchy(bones: &[BoneInfo]) -> Result<(), FormatError> {
+    let _ = bone_topo_order(bones.len(), |i| bones[i].parent_index)?;
+    Ok(())
+}
+
+fn detect_head_bone(bones: &[RawBone]) -> Option<usize> {
     let mut best: Option<(u8, usize)> = None;
-    for (idx, name, _, _, _) in bones {
-        let lower = name.to_ascii_lowercase();
+    for bone in bones {
+        let lower = bone.name.to_ascii_lowercase();
         let priority = if lower == "head" || lower == "c_head" || lower == "bip001_head" {
             Some(0)
         } else if lower.ends_with("_head") && !lower.contains("lod") {
@@ -1020,7 +1112,7 @@ fn detect_head_bone(
         };
         if let Some(p) = priority {
             if best.is_none_or(|(bp, _)| p < bp) {
-                best = Some((p, *idx));
+                best = Some((p, bone.index));
             }
         }
     }
@@ -1208,7 +1300,7 @@ fn decode_mesh_lod0(data: &[u8], raw: &RawMeshRecord) -> Result<DecodedMesh, For
         if !raw.attrs1.is_empty() && raw.ext_streams.first().is_some_and(|e| e.len() >= 3) {
             let ext = &raw.ext_streams[0];
             let byte_len = ext[2] as usize;
-            let stride = if vcount > 0 { byte_len / vcount } else { 0 };
+            let stride = byte_len.checked_div(vcount).unwrap_or(0);
             (ext[1] as usize, stride, byte_len)
         } else {
             let stride = raw.stride0 as usize;
@@ -1253,14 +1345,34 @@ fn decode_mesh_lod0(data: &[u8], raw: &RawMeshRecord) -> Result<DecodedMesh, For
     };
     let idx_slice = slice_checked(data, idx_off, idx_len, "MMB index buffer")?;
 
+    if !icount.is_multiple_of(3) {
+        return Err(FormatError::InvalidData(format!(
+            "MMB mesh '{}' index count {icount} is not a multiple of 3",
+            raw.name
+        )));
+    }
     let mut indices = Vec::with_capacity(icount);
     if raw.index_type == 1 {
-        for c in idx_slice.chunks_exact(4) {
-            indices.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+        for c in idx_slice.as_chunks::<4>().0 {
+            let idx = u32::from_le_bytes(*c);
+            if (idx as usize) >= vcount {
+                return Err(FormatError::InvalidData(format!(
+                    "MMB mesh '{}' index {idx} out of range for {vcount} vertices",
+                    raw.name
+                )));
+            }
+            indices.push(idx);
         }
     } else {
-        for c in idx_slice.chunks_exact(2) {
-            indices.push(u16::from_le_bytes([c[0], c[1]]) as u32);
+        for c in idx_slice.as_chunks::<2>().0 {
+            let idx = u16::from_le_bytes(*c) as u32;
+            if (idx as usize) >= vcount {
+                return Err(FormatError::InvalidData(format!(
+                    "MMB mesh '{}' index {idx} out of range for {vcount} vertices",
+                    raw.name
+                )));
+            }
+            indices.push(idx);
         }
     }
 
@@ -1319,7 +1431,7 @@ fn decode_mesh_lod0(data: &[u8], raw: &RawMeshRecord) -> Result<DecodedMesh, For
         let ext = &raw.ext_streams[0];
         let alt_off = ext[4] as usize;
         let alt_len = ext[5] as usize;
-        let alt_stride = if vcount > 0 { alt_len / vcount } else { 0 };
+        let alt_stride = alt_len.checked_div(vcount).unwrap_or(0);
         let alt_slice = slice_checked(data, alt_off, alt_len, "MMB alt vertex stream")?;
         decode_attr_list(
             &raw.attrs1,
@@ -1444,11 +1556,21 @@ fn decode_attr_list(
             )?,
             8 => decode_colors(stream, stride, start, vcount, &mut out.colors)?,
             10 => 4,
-            _ => 0,
+            other => {
+                return Err(FormatError::UnsupportedFormat(format!(
+                    "unsupported MMB vertex attribute kind {other} (format 0x{:04x})",
+                    attr.format
+                )));
+            }
         };
         *attr_off = attr_off.checked_add(advance).ok_or_else(|| {
             FormatError::InvalidData("MMB vertex attribute offset overflow".to_string())
         })?;
+    }
+    if vcount > 0 && ((off0 > 0 && off0 > s0_stride) || (off1 > 0 && off1 > s1_stride)) {
+        return Err(FormatError::InvalidData(format!(
+            "MMB vertex attribute layout ({off0}/{off1}) exceeds stream strides ({s0_stride}/{s1_stride})"
+        )));
     }
     Ok(())
 }
@@ -1717,168 +1839,14 @@ fn slice_checked<'a>(
     Ok(&buf[offset..end])
 }
 
-const MAT4_IDENTITY: [f32; 16] = [
-    1.0, 0.0, 0.0, 0.0,
-    0.0, 1.0, 0.0, 0.0,
-    0.0, 0.0, 1.0, 0.0,
-    0.0, 0.0, 0.0, 1.0,
-];
-
-// Rotation matrix mapping Snowdrop row-vectors (x, y, z) to (+z, -x, +y).
-const SWIZZLE_P: [f32; 16] = [
-    0.0, -1.0, 0.0, 0.0,
-    0.0,  0.0, 1.0, 0.0,
-    1.0,  0.0, 0.0, 0.0,
-    0.0,  0.0, 0.0, 1.0,
-];
-
-const SWIZZLE_P_T: [f32; 16] = [
-     0.0, 0.0, 1.0, 0.0,
-    -1.0, 0.0, 0.0, 0.0,
-     0.0, 1.0, 0.0, 0.0,
-     0.0, 0.0, 0.0, 1.0,
-];
-
-fn swizzle_bind_matrix(raw: &[f32; 16]) -> [f32; 16] {
-    mat4_mul_row(&mat4_mul_row(&SWIZZLE_P_T, raw), &SWIZZLE_P)
-}
-
-fn mat4_mul_row(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
-    let mut out = [0.0f32; 16];
-    for r in 0..4 {
-        for c in 0..4 {
-            out[r * 4 + c] = a[r * 4] * b[c]
-                + a[r * 4 + 1] * b[4 + c]
-                + a[r * 4 + 2] * b[8 + c]
-                + a[r * 4 + 3] * b[12 + c];
-        }
-    }
-    out
-}
-
 fn decompose_matrix_trs(m: &[f32; 16]) -> BoneTransform {
-    let translation = [m[12], m[13], m[14]];
-    let mut r0 = [m[0], m[1], m[2]];
-    let mut r1 = [m[4], m[5], m[6]];
-    let mut r2 = [m[8], m[9], m[10]];
-
-    let mut sx = vec3_len(r0);
-    let sy = vec3_len(r1);
-    let sz = vec3_len(r2);
-
-    if sx > NORM_EPS {
-        r0 = [r0[0] / sx, r0[1] / sx, r0[2] / sx];
-    } else {
-        r0 = [1.0, 0.0, 0.0];
-        sx = 1.0;
-    }
-    if sy > NORM_EPS {
-        r1 = [r1[0] / sy, r1[1] / sy, r1[2] / sy];
-    } else {
-        r1 = [0.0, 1.0, 0.0];
-    }
-    if sz > NORM_EPS {
-        r2 = [r2[0] / sz, r2[1] / sz, r2[2] / sz];
-    } else {
-        r2 = [0.0, 0.0, 1.0];
-    }
-
-    let det = r0[0] * (r1[1] * r2[2] - r1[2] * r2[1])
-        - r0[1] * (r1[0] * r2[2] - r1[2] * r2[0])
-        + r0[2] * (r1[0] * r2[1] - r1[1] * r2[0]);
-    if det < 0.0 {
-        sx = -sx;
-        r0 = [-r0[0], -r0[1], -r0[2]];
-    }
-
-    // Transpose to column-vector rotation so quaternion matches glTF conventions.
-    let c00 = r0[0];
-    let c01 = r1[0];
-    let c02 = r2[0];
-    let c10 = r0[1];
-    let c11 = r1[1];
-    let c12 = r2[1];
-    let c20 = r0[2];
-    let c21 = r1[2];
-    let c22 = r2[2];
-
-    let trace = c00 + c11 + c22;
-    let mut q = if trace > 0.0 {
-        let s = (trace + 1.0).sqrt() * 2.0;
-        [(c21 - c12) / s, (c02 - c20) / s, (c10 - c01) / s, 0.25 * s]
-    } else if c00 > c11 && c00 > c22 {
-        let s = (1.0 + c00 - c11 - c22).sqrt() * 2.0;
-        [0.25 * s, (c01 + c10) / s, (c02 + c20) / s, (c21 - c12) / s]
-    } else if c11 > c22 {
-        let s = (1.0 + c11 - c00 - c22).sqrt() * 2.0;
-        [(c01 + c10) / s, 0.25 * s, (c12 + c21) / s, (c02 - c20) / s]
-    } else {
-        let s = (1.0 + c22 - c00 - c11).sqrt() * 2.0;
-        [(c02 + c20) / s, (c12 + c21) / s, 0.25 * s, (c10 - c01) / s]
-    };
-    let qlen = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
-    if qlen > NORM_EPS {
-        for x in &mut q {
-            *x /= qlen;
-        }
-    } else {
-        q = [0.0, 0.0, 0.0, 1.0];
-    }
-
+    let (translation, rotation_quat, scale) = decompose_matrix_trs_raw(m);
     BoneTransform {
         translation,
-        rotation_quat: q,
-        scale: [sx, if sy > NORM_EPS { sy } else { 1.0 }, if sz > NORM_EPS { sz } else { 1.0 }],
+        rotation_quat,
+        scale,
         bind_matrix: *m,
     }
-}
-
-fn mat4_invert_affine(m: &[f32; 16]) -> [f32; 16] {
-    let a00 = m[0];
-    let a01 = m[1];
-    let a02 = m[2];
-    let a10 = m[4];
-    let a11 = m[5];
-    let a12 = m[6];
-    let a20 = m[8];
-    let a21 = m[9];
-    let a22 = m[10];
-
-    let c00 = a11 * a22 - a12 * a21;
-    let c01 = -(a10 * a22 - a12 * a20);
-    let c02 = a10 * a21 - a11 * a20;
-    let det = a00 * c00 + a01 * c01 + a02 * c02;
-    if det.abs() <= NORM_EPS {
-        return MAT4_IDENTITY;
-    }
-    let inv_det = 1.0 / det;
-    let r00 = c00 * inv_det;
-    let r01 = (-(a01 * a22 - a02 * a21)) * inv_det;
-    let r02 = (a01 * a12 - a02 * a11) * inv_det;
-    let r10 = c01 * inv_det;
-    let r11 = (a00 * a22 - a02 * a20) * inv_det;
-    let r12 = (-(a00 * a12 - a02 * a10)) * inv_det;
-    let r20 = c02 * inv_det;
-    let r21 = (-(a00 * a21 - a01 * a20)) * inv_det;
-    let r22 = (a00 * a11 - a01 * a10) * inv_det;
-
-    let tx = m[12];
-    let ty = m[13];
-    let tz = m[14];
-    let itx = -(tx * r00 + ty * r10 + tz * r20);
-    let ity = -(tx * r01 + ty * r11 + tz * r21);
-    let itz = -(tx * r02 + ty * r12 + tz * r22);
-
-    [
-        r00, r01, r02, 0.0,
-        r10, r11, r12, 0.0,
-        r20, r21, r22, 0.0,
-        itx, ity, itz, 1.0,
-    ]
-}
-
-fn vec3_len(v: [f32; 3]) -> f32 {
-    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
 }
 
 fn sanitize_obj_name(name: &str) -> String {
@@ -1896,66 +1864,5 @@ fn sanitize_obj_name(name: &str) -> String {
         "mesh".to_string()
     } else {
         cleaned
-    }
-}
-
-fn encode_base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((n >> 6) & 63) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(n & 63) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn matrix_swizzle_and_affine_inverse_roundtrip() {
-        let mut raw = MAT4_IDENTITY;
-        raw[12] = 2.0;
-        raw[13] = 3.0;
-        raw[14] = 5.0;
-        let swiz = swizzle_bind_matrix(&raw);
-        let trs = decompose_matrix_trs(&swiz);
-        assert!((trs.translation()[0] - 5.0).abs() < 1e-6);
-        assert!((trs.translation()[1] + 2.0).abs() < 1e-6);
-        assert!((trs.translation()[2] - 3.0).abs() < 1e-6);
-
-        let inv = mat4_invert_affine(&swiz);
-        let prod = mat4_mul_row(&swiz, &inv);
-        for i in 0..16 {
-            assert!(
-                (prod[i] - MAT4_IDENTITY[i]).abs() < 1e-5,
-                "mismatch at {i}: {}",
-                prod[i]
-            );
-        }
-    }
-
-    #[test]
-    fn base64_encodes_rfc4648_vectors() {
-        assert_eq!(encode_base64(b""), "");
-        assert_eq!(encode_base64(b"f"), "Zg==");
-        assert_eq!(encode_base64(b"fo"), "Zm8=");
-        assert_eq!(encode_base64(b"foo"), "Zm9v");
-        assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
     }
 }

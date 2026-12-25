@@ -1,13 +1,19 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use hunter_mcp::decompress::{KeyRing, SnowdropCipher};
-use hunter_mcp::sdf::{discover_tocs, ArchiveOptions, AssetKind, SdfArchive, SearchQuery};
-use hunter_mcp::service::{HunterService, ServiceConfig};
+use hunter_mcp::sdf::{
+    discover_tocs, ArchiveOptions, AssetKind, ReaderError, SdfArchive, SdfError, SearchQuery,
+};
+use hunter_mcp::service::{
+    EntrySelector, HunterService, InspectDetails, ServiceConfig, TextureExportFormat,
+};
+
+static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 struct TempDirGuard {
     path: PathBuf,
@@ -15,11 +21,9 @@ struct TempDirGuard {
 
 impl TempDirGuard {
     fn new(prefix: &str) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("{prefix}_{}_{nanos}", std::process::id()));
+        let seq = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("{prefix}_{}_{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("create temp dir");
         Self { path }
     }
@@ -415,4 +419,399 @@ fn live_game_discover_and_cache_roundtrip() {
     let warm = SdfArchive::open_with_options(&tocs[0], opts).expect("warm open");
     assert!(warm.from_cache());
     assert_eq!(warm.entry_count(), cold.entry_count());
+}
+
+fn write_paged_zlib_archive(
+    dir: &Path,
+    path: &str,
+    page0: &[u8],
+    page1: &[u8],
+    declared_comp_override: Option<u32>,
+) -> PathBuf {
+    fs::create_dir_all(dir).expect("create paged dir");
+    let c0 = zlib_compress(page0);
+    let c1 = zlib_compress(page1);
+    let mut sdfdata = Vec::new();
+    sdfdata.extend_from_slice(&c0);
+    sdfdata.extend_from_slice(&c1);
+    // Append trailing bytes so EOF checks alone would not catch an oversized page table.
+    sdfdata.extend_from_slice(&[0xEE; 128]);
+
+    let uncomp_size = (page0.len() + page1.len()) as u32;
+    let actual_comp = (c0.len() + c1.len()) as u32;
+    let comp_size = declared_comp_override.unwrap_or(actual_comp);
+
+    let mut trie = Vec::new();
+    for seg in path.as_bytes().chunks(0x1F) {
+        trie.push(seg.len() as u8);
+        trie.extend_from_slice(seg);
+    }
+    trie.push(0x42); // 1 chunk
+    trie.extend_from_slice(&0u32.to_le_bytes()); // chunk 0 prefix
+    trie.push(0x03 | 0x10 | 0x20); // ul=4, ol=4, compressed
+    trie.extend_from_slice(&uncomp_size.to_le_bytes());
+    trie.extend_from_slice(&comp_size.to_le_bytes());
+    trie.extend_from_slice(&0u32.to_le_bytes()); // offset 0
+    trie.extend_from_slice(&(c0.len() as u16).to_le_bytes());
+    trie.extend_from_slice(&(c1.len() as u16).to_le_bytes());
+    trie.extend_from_slice(&0u32.to_le_bytes()); // trailing_hash
+
+    let comp_toc = zlib_compress(&trie);
+    let mut toc = Vec::new();
+    toc.extend_from_slice(b"WEST");
+    toc.extend_from_slice(&23u32.to_le_bytes());
+    toc.extend_from_slice(&(trie.len() as u32).to_le_bytes());
+    toc.extend_from_slice(&(comp_toc.len() as u32).to_le_bytes());
+    toc.extend_from_slice(&0u32.to_le_bytes());
+    toc.extend_from_slice(&0u32.to_le_bytes());
+    toc.extend_from_slice(&0u32.to_le_bytes());
+    toc.extend_from_slice(&[0u8; 0x30]);
+    toc.push(0);
+    toc.push(0);
+    toc.extend_from_slice(&comp_toc);
+
+    let toc_path = dir.join("sdf.sdftoc");
+    fs::write(&toc_path, &toc).expect("write paged sdftoc");
+    fs::write(dir.join("sdf-A-0000.sdfdata"), &sdfdata).expect("write paged sdfdata");
+    toc_path
+}
+
+#[test]
+fn paged_chunk_extracts_when_valid_and_rejects_mismatched_compressed_size() {
+    let root = TempDirGuard::new("hunter_sdf_paged");
+    let page0 = vec![0x11u8; 0x10000];
+    let page1 = vec![0x22u8; 0x200];
+
+    let good_toc = write_paged_zlib_archive(&root.path().join("good"), "big/data.bin", &page0, &page1, None);
+    let good = SdfArchive::open_with_options(&good_toc, ArchiveOptions::new().with_disk_cache(false))
+        .expect("open valid paged archive");
+    let got = good.read_raw("big/data.bin").expect("read valid paged chunk");
+    assert_eq!(got.len(), page0.len() + page1.len());
+    assert_eq!(&got[..page0.len()], page0.as_slice());
+    assert_eq!(&got[page0.len()..], page1.as_slice());
+
+    let short_toc = write_paged_zlib_archive(
+        &root.path().join("short"),
+        "big/data.bin",
+        &page0,
+        &page1,
+        Some(10),
+    );
+    let short_arch = SdfArchive::open_with_options(&short_toc, ArchiveOptions::new().with_disk_cache(false))
+        .expect("open short paged archive");
+    assert!(matches!(
+        short_arch.read_raw("big/data.bin"),
+        Err(SdfError::Reader(ReaderError::InvalidChunkLayout { .. }))
+    ));
+
+    let over_toc = write_paged_zlib_archive(
+        &root.path().join("over"),
+        "big/data.bin",
+        &page0,
+        &page1,
+        Some(10_000),
+    );
+    let over_arch = SdfArchive::open_with_options(&over_toc, ArchiveOptions::new().with_disk_cache(false))
+        .expect("open over paged archive");
+    assert!(matches!(
+        over_arch.read_raw("big/data.bin"),
+        Err(SdfError::Reader(ReaderError::InvalidChunkLayout { .. }))
+    ));
+}
+
+fn build_stf2_rgba8(width: u32, height: u32, fmt_byte: u8) -> Vec<u8> {
+    let mut out = vec![0u8; 0x4C];
+    out[..4].copy_from_slice(b"STF\x02");
+    let q: u64 = (fmt_byte as u64)
+        | (1u64 << 8)
+        | ((width as u64 & 0x7FFF) << 10)
+        | ((height as u64 & 0x7FFF) << 25)
+        | (1u64 << 40)
+        | (1u64 << 56);
+    out[4..12].copy_from_slice(&q.to_le_bytes());
+    let pixel_bytes = if fmt_byte == 0x49 {
+        // BC6H_UF16: 16 bytes per 4x4 block.
+        width.div_ceil(4) as usize * height.div_ceil(4) as usize * 16
+    } else {
+        (width * height * 4) as usize
+    };
+    out.resize(out.len() + pixel_bytes, 0x33);
+    out
+}
+
+#[test]
+fn memory_budget_rejects_full_read_while_prefix_inspect_succeeds() {
+    let root = TempDirGuard::new("hunter_sdf_budget");
+    let big_tex = build_stf2_rgba8(32, 32, 0x0E); // 4096 + 76 = 4172 bytes
+    let toc = write_synthetic_archive(
+        &root.path().join("data"),
+        &[],
+        &[SyntheticEntrySpec {
+            path: "art/large.dds",
+            header_index: None,
+            chunks: vec![SyntheticChunkSpec {
+                data: &big_tex,
+                compress: false,
+            }],
+        }],
+    );
+
+    let archive = SdfArchive::open_with_options(
+        &toc,
+        ArchiveOptions::new()
+            .with_disk_cache(false)
+            .with_max_entry_bytes(512),
+    )
+    .expect("open archive with small budget");
+    assert!(matches!(
+        archive.read_raw("art/large.dds"),
+        Err(SdfError::Reader(ReaderError::MemoryBudgetExceeded { .. }))
+    ));
+
+    let service = HunterService::with_config(
+        ServiceConfig::from_env()
+            .with_disk_cache(false)
+            .with_max_entry_bytes(512),
+    );
+    let report = service
+        .inspect(&toc, &EntrySelector::Path("art/large.dds".to_string()))
+        .expect("inspect texture header without full extraction");
+    assert_eq!(report.assembled_size(), big_tex.len());
+    assert!(matches!(report.details(), InspectDetails::Texture(m) if m.width() == 32 && m.height() == 32));
+}
+
+#[test]
+fn service_archive_cache_invalidates_evicts_lru_and_respects_zero_capacity() {
+    let root = TempDirGuard::new("hunter_sdf_memcache");
+    let toc_a = write_synthetic_archive(
+        &root.path().join("a"),
+        &[],
+        &[SyntheticEntrySpec {
+            path: "a.txt",
+            header_index: None,
+            chunks: vec![SyntheticChunkSpec {
+                data: b"v1",
+                compress: false,
+            }],
+        }],
+    );
+    let toc_b = write_synthetic_archive(
+        &root.path().join("b"),
+        &[],
+        &[SyntheticEntrySpec {
+            path: "b.txt",
+            header_index: None,
+            chunks: vec![SyntheticChunkSpec {
+                data: b"b1",
+                compress: false,
+            }],
+        }],
+    );
+    let toc_c = write_synthetic_archive(
+        &root.path().join("c"),
+        &[],
+        &[SyntheticEntrySpec {
+            path: "c.txt",
+            header_index: None,
+            chunks: vec![SyntheticChunkSpec {
+                data: b"c1",
+                compress: false,
+            }],
+        }],
+    );
+
+    let service = HunterService::with_config(
+        ServiceConfig::from_env()
+            .with_disk_cache(false)
+            .with_memory_cache_capacity(2),
+    );
+    assert_eq!(service.toc_stats(&toc_a).unwrap().entry_count(), 1);
+    assert_eq!(service.toc_stats(&toc_b).unwrap().entry_count(), 1);
+    assert_eq!(service.cached_archive_count(), 2);
+    assert_eq!(service.toc_stats(&toc_c).unwrap().entry_count(), 1);
+    assert_eq!(service.cached_archive_count(), 2);
+
+    // Replace toc_a with different size (2 entries) during the same service session.
+    write_synthetic_archive(
+        &root.path().join("a"),
+        &[],
+        &[
+            SyntheticEntrySpec {
+                path: "a1.txt",
+                header_index: None,
+                chunks: vec![SyntheticChunkSpec {
+                    data: b"updated-payload-1",
+                    compress: false,
+                }],
+            },
+            SyntheticEntrySpec {
+                path: "a2.txt",
+                header_index: None,
+                chunks: vec![SyntheticChunkSpec {
+                    data: b"updated-payload-2",
+                    compress: false,
+                }],
+            },
+        ],
+    );
+    assert_eq!(service.toc_stats(&toc_a).unwrap().entry_count(), 2);
+
+    let no_mem = HunterService::with_config(
+        ServiceConfig::from_env()
+            .with_disk_cache(false)
+            .with_memory_cache_capacity(0),
+    );
+    assert_eq!(no_mem.toc_stats(&toc_a).unwrap().entry_count(), 2);
+    assert_eq!(no_mem.cached_archive_count(), 0);
+}
+
+#[test]
+fn export_texture_stages_writes_and_disambiguates_same_stem_flat_exports() {
+    let root = TempDirGuard::new("hunter_sdf_export_safe");
+    let out_dir = root.path().join("out");
+    let bc6h = build_stf2_rgba8(4, 4, 0x49); // BC6H_UF16: PNG preview unsupported
+    let tex_a = build_stf2_rgba8(4, 4, 0x0E);
+    let mut tex_b = build_stf2_rgba8(4, 4, 0x0E);
+    tex_b[0x4C] = 0x99;
+
+    let toc = write_synthetic_archive(
+        &root.path().join("data"),
+        &[],
+        &[
+            SyntheticEntrySpec {
+                path: "fx/hdr.dds",
+                header_index: None,
+                chunks: vec![SyntheticChunkSpec {
+                    data: &bc6h,
+                    compress: false,
+                }],
+            },
+            SyntheticEntrySpec {
+                path: "dir_a/diffuse.dds",
+                header_index: None,
+                chunks: vec![SyntheticChunkSpec {
+                    data: &tex_a,
+                    compress: false,
+                }],
+            },
+            SyntheticEntrySpec {
+                path: "dir_b/diffuse.dds",
+                header_index: None,
+                chunks: vec![SyntheticChunkSpec {
+                    data: &tex_b,
+                    compress: false,
+                }],
+            },
+        ],
+    );
+
+    let service = HunterService::with_config(ServiceConfig::from_env().with_disk_cache(false));
+
+    // BC6H with Both fails before writing DDS or PNG.
+    assert!(service
+        .export_texture(
+            &toc,
+            &EntrySelector::Path("fx/hdr.dds".to_string()),
+            &out_dir,
+            TextureExportFormat::Both,
+            false,
+        )
+        .is_err());
+    assert!(
+        !out_dir.exists() || fs::read_dir(&out_dir).unwrap().next().is_none(),
+        "failed BC6H export must leave no partial files"
+    );
+
+    let r1 = service
+        .export_texture(
+            &toc,
+            &EntrySelector::Path("dir_a/diffuse.dds".to_string()),
+            &out_dir,
+            TextureExportFormat::Dds,
+            false,
+        )
+        .expect("export dir_a/diffuse.dds");
+    let r2 = service
+        .export_texture(
+            &toc,
+            &EntrySelector::Path("dir_b/diffuse.dds".to_string()),
+            &out_dir,
+            TextureExportFormat::Dds,
+            false,
+        )
+        .expect("export dir_b/diffuse.dds");
+    let p1 = PathBuf::from(r1.files_written()[0].path());
+    let p2 = PathBuf::from(r2.files_written()[0].path());
+    assert_ne!(p1, p2);
+    assert!(p1.is_file() && p2.is_file());
+    assert_ne!(fs::read(&p1).unwrap(), fs::read(&p2).unwrap());
+}
+
+#[test]
+fn disk_cache_rejects_corrupted_hash_table() {
+    let root = TempDirGuard::new("hunter_sdf_cache_corrupt");
+    let cache_dir = TempDirGuard::new("hunter_sdf_cache_corrupt_dir");
+    let toc = write_synthetic_archive(
+        &root.path().join("data"),
+        &[],
+        &[
+            SyntheticEntrySpec {
+                path: "assets/alpha.txt",
+                header_index: None,
+                chunks: vec![SyntheticChunkSpec {
+                    data: b"alpha",
+                    compress: false,
+                }],
+            },
+            SyntheticEntrySpec {
+                path: "assets/beta.txt",
+                header_index: None,
+                chunks: vec![SyntheticChunkSpec {
+                    data: b"beta",
+                    compress: false,
+                }],
+            },
+        ],
+    );
+
+    let opts = ArchiveOptions::new().with_cache_dir(cache_dir.path());
+    let cold = SdfArchive::open_with_options(&toc, opts.clone()).expect("cold open");
+    assert!(!cold.from_cache());
+
+    let hmci_path = fs::read_dir(cache_dir.path())
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|ext| ext == "hmci"))
+        .expect("hmci file written");
+    let original = fs::read(&hmci_path).unwrap();
+
+    // Case 1: flip a byte inside the trailing by_hash table so hash no longer matches entry path.
+    let mut bad_hash = original.clone();
+    let tail_len = bad_hash.len();
+    bad_hash[tail_len - 12] ^= 0xFF;
+    fs::write(&hmci_path, &bad_hash).unwrap();
+    let reloaded1 = SdfArchive::open_with_options(&toc, opts.clone()).expect("reparse on bad hash");
+    assert!(!reloaded1.from_cache());
+    assert!(reloaded1.entry("assets/alpha.txt").is_some());
+    assert!(reloaded1.entry("assets/beta.txt").is_some());
+
+    // Case 2: swap the two (u64 hash, u32 id) entries so by_hash is unsorted.
+    let mut unsorted = original.clone();
+    let n = unsorted.len();
+    let a = unsorted[n - 24..n - 12].to_vec();
+    let b = unsorted[n - 12..n].to_vec();
+    unsorted[n - 24..n - 12].copy_from_slice(&b);
+    unsorted[n - 12..n].copy_from_slice(&a);
+    fs::write(&hmci_path, &unsorted).unwrap();
+    let reloaded2 = SdfArchive::open_with_options(&toc, opts.clone()).expect("reparse on unsorted");
+    assert!(!reloaded2.from_cache());
+
+    // Case 3: truncate hash_cnt to 1 (mismatched with 2 entries).
+    let mut mismatched = original[..original.len() - 12].to_vec();
+    let cnt_off = original.len() - 28;
+    mismatched[cnt_off..cnt_off + 4].copy_from_slice(&1u32.to_le_bytes());
+    fs::write(&hmci_path, &mismatched).unwrap();
+    let reloaded3 = SdfArchive::open_with_options(&toc, opts).expect("reparse on mismatched count");
+    assert!(!reloaded3.from_cache());
 }

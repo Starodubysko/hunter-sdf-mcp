@@ -170,6 +170,6 @@ Open a pull request with a summary of your change and test results.
 [MIT](LICENSE) © 2026 Starodubysko
 
 Third-party crate licenses are listed in
-[THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt). Hunter-MCP is not
+[THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES). Hunter-MCP is not
 affiliated with Ubisoft, Massive Entertainment, Epic Games / RAD Game Tools or
 the third-party [Hunter](https://dtzxporter.com/tools/hunter) utility.

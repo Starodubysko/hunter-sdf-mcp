@@ -178,6 +178,7 @@ pub struct SdfTocHeader {
 }
 
 impl SdfTocHeader {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_parts(
         version: u32,
         game_id: u8,
@@ -323,6 +324,7 @@ pub struct SdfChunk {
 }
 
 impl SdfChunk {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         pkg_id: u16,
         offset: u64,
@@ -577,7 +579,7 @@ pub(crate) fn parse_sdftoc(
     if flag2 != 0 {
         let loc_raw = slice_checked(raw, pos, LOCALE_BLOCK_LEN, "locale block")?;
         pos += LOCALE_BLOCK_LEN;
-        for slot in loc_raw.chunks_exact(LOCALE_SLOT_LEN) {
+        for slot in loc_raw.as_chunks::<LOCALE_SLOT_LEN>().0 {
             let end = slot.iter().position(|&b| b == 0).unwrap_or(LOCALE_SLOT_LEN);
             if end > 0 {
                 locales.push(String::from_utf8_lossy(&slot[..end]).into_owned());
@@ -827,8 +829,8 @@ fn parse_leaf_chunks(
                 .ok_or(TocError::Truncated("chunk page sizes"))?;
             let page_bytes = slice_checked(toc, *off, page_table_len, "chunk page sizes")?;
             let mut list = Vec::with_capacity(npages);
-            for pair in page_bytes.chunks_exact(2) {
-                list.push(u16::from_le_bytes([pair[0], pair[1]]));
+            for pair in page_bytes.as_chunks::<2>().0 {
+                list.push(u16::from_le_bytes(*pair));
             }
             *off += page_table_len;
             ChunkPages::Paged(list)

@@ -18,7 +18,7 @@ pub use model::{
 };
 pub use texture::{
     convert_to_dds, decode_rgba8, encode_png_rgba8, export_png_preview, inspect_texture,
-    DecodedImage, RgbaChannelStats, TextureContainerKind, TextureMetadata,
+    inspect_texture_header, DecodedImage, RgbaChannelStats, TextureContainerKind, TextureMetadata,
 };
 
 /// Errors produced while parsing or exporting decoded Snowdrop assets.

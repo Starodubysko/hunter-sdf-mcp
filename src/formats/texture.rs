@@ -26,6 +26,7 @@ const DDS_HEADER_LEN: usize = 0x80;
 const DX10_HEADER_LEN: usize = 0x14;
 const DDS_PREFIX_LEN: usize = 0x20;
 const DDPF_FOURCC: u32 = 0x4;
+const DDS_RESOURCE_MISC_TEXTURECUBE: u32 = 0x4;
 
 /// Container kind detected for a Snowdrop texture payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -146,7 +147,7 @@ impl RgbaChannelStats {
         let mut sums = [0u64; 4];
         let mut min_v = [255u8; 4];
         let mut max_v = [0u8; 4];
-        for px in rgba.chunks_exact(4) {
+        for px in rgba.as_chunks::<4>().0 {
             for c in 0..4 {
                 let v = px[c];
                 if v != 0 {
@@ -440,12 +441,55 @@ fn calc_mip_size(layout: DxgiLayout, width: u32, height: u32, depth: u32) -> Opt
 struct ParsedTexture<'a> {
     meta: TextureMetadata,
     layout: DxgiLayout,
-    mip_slices: Vec<&'a [u8]>,
+    surfaces: Vec<Vec<&'a [u8]>>,
+}
+
+impl<'a> ParsedTexture<'a> {
+    fn mip0(&self) -> Option<&'a [u8]> {
+        self.surfaces.first().and_then(|e| e.first()).copied()
+    }
 }
 
 /// Inspects a Snowdrop `STF\x02`, standard `DDS ` or `0x20`-byte prefixed `DDS ` payload.
 pub fn inspect_texture(data: &[u8]) -> Result<TextureMetadata, FormatError> {
-    Ok(parse_texture(data)?.meta)
+    inspect_texture_header(data, data.len())
+}
+
+/// Inspects a texture header from `prefix` while validating pixel bounds against `total_len`.
+pub fn inspect_texture_header(
+    prefix: &[u8],
+    total_len: usize,
+) -> Result<TextureMetadata, FormatError> {
+    let effective_len = total_len.max(prefix.len());
+    if prefix.len() < 4 {
+        return Err(FormatError::Truncated {
+            context: "texture magic",
+            needed: 4,
+            available: prefix.len(),
+        });
+    }
+    if prefix[..4] == MAGIC_STF2 {
+        let header = parse_stf2_header(prefix, effective_len)?;
+        return Ok(header.meta);
+    }
+    if prefix[..4] == MAGIC_DDS {
+        let header = parse_dds_header(prefix, effective_len, TextureContainerKind::Dds)?;
+        return Ok(header.meta);
+    }
+    if prefix.len() >= DDS_PREFIX_LEN + DDS_HEADER_LEN
+        && prefix[DDS_PREFIX_LEN..DDS_PREFIX_LEN + 4] == MAGIC_DDS
+    {
+        let header = parse_dds_header(
+            &prefix[DDS_PREFIX_LEN..],
+            effective_len.saturating_sub(DDS_PREFIX_LEN),
+            TextureContainerKind::DdsPrefixed,
+        )?;
+        return Ok(header.meta);
+    }
+    Err(FormatError::InvalidMagic {
+        expected: "STF\\x02 or DDS ",
+        actual: hex_preview(&prefix[..4]),
+    })
 }
 
 /// Converts a Snowdrop `STF\x02` texture into a standard `DDS ` + `DX10` file or normalizes `DDS ` inputs.
@@ -464,9 +508,7 @@ pub fn convert_to_dds(data: &[u8]) -> Result<Vec<u8>, FormatError> {
 pub fn decode_rgba8(data: &[u8]) -> Result<DecodedImage, FormatError> {
     let parsed = parse_texture(data)?;
     let mip0 = parsed
-        .mip_slices
-        .first()
-        .copied()
+        .mip0()
         .ok_or_else(|| FormatError::InvalidData("texture contains no mip levels".to_string()))?;
     let w = parsed.meta.width;
     let h = parsed.meta.height;
@@ -498,9 +540,7 @@ pub fn export_png_preview(
 ) -> Result<(Vec<u8>, TextureMetadata, RgbaChannelStats), FormatError> {
     let parsed = parse_texture(data)?;
     let mip0 = parsed
-        .mip_slices
-        .first()
-        .copied()
+        .mip0()
         .ok_or_else(|| FormatError::InvalidData("texture contains no mip levels".to_string()))?;
     let full_rgba = decode_surface_to_rgba8(
         parsed.layout.dxgi,
@@ -543,7 +583,13 @@ fn parse_texture(data: &[u8]) -> Result<ParsedTexture<'_>, FormatError> {
     })
 }
 
-fn parse_stf2(data: &[u8]) -> Result<ParsedTexture<'_>, FormatError> {
+struct ParsedStf2Header {
+    meta: TextureMetadata,
+    layout: DxgiLayout,
+    per_elem_mip_sizes: Vec<usize>,
+}
+
+fn parse_stf2_header(data: &[u8], total_len: usize) -> Result<ParsedStf2Header, FormatError> {
     if data.len() < STF_HEADER_LEN {
         return Err(FormatError::Truncated {
             context: "STF\\x02 header",
@@ -579,25 +625,84 @@ fn parse_stf2(data: &[u8]) -> Result<ParsedTexture<'_>, FormatError> {
     };
     let mip_count = (base_mips + extra_mips).max(1);
 
-    let mut mip_sizes = Vec::with_capacity(mip_count as usize);
+    let mut per_elem_mip_sizes = Vec::with_capacity(mip_count as usize);
     let (mut mw, mut mh, mut md) = (width, height, depth);
     for _ in 0..mip_count {
         let slice_bytes = calc_mip_size(layout, mw, mh, md).ok_or_else(|| {
             FormatError::InvalidData("STF mipmap size overflow".to_string())
         })?;
-        let mip_bytes = slice_bytes.checked_mul(array_size as usize).ok_or_else(|| {
+        slice_bytes.checked_mul(array_size as usize).ok_or_else(|| {
             FormatError::InvalidData("STF mipmap array size overflow".to_string())
         })?;
-        mip_sizes.push(mip_bytes);
+        per_elem_mip_sizes.push(slice_bytes);
         mw = (mw >> 1).max(1);
         mh = (mh >> 1).max(1);
         md = (md >> 1).max(1);
     }
 
     // STF payloads store mips smallest-to-largest; mips of at least 0x1000 bytes align to (cursor & 0xF) == 0xC.
-    let mut smallest_first: Vec<&[u8]> = Vec::with_capacity(mip_sizes.len());
     let mut cursor = STF_HEADER_LEN;
-    for &sz in mip_sizes.iter().rev() {
+    for &slice_bytes in per_elem_mip_sizes.iter().rev() {
+        let sz = slice_bytes.checked_mul(array_size as usize).ok_or_else(|| {
+            FormatError::InvalidData("STF mipmap array size overflow".to_string())
+        })?;
+        if sz >= 0x1000 && (cursor & 0xF) != 0xC {
+            let align_rem = cursor
+                .checked_add(4)
+                .ok_or_else(|| FormatError::InvalidData("STF mipmap cursor overflow".to_string()))?
+                & 0xF;
+            cursor = cursor
+                .checked_sub(align_rem)
+                .and_then(|c| c.checked_add(0x10))
+                .ok_or_else(|| FormatError::InvalidData("STF mipmap cursor overflow".to_string()))?;
+        }
+        let end = cursor.checked_add(sz).ok_or_else(|| {
+            FormatError::InvalidData("STF mipmap cursor overflow".to_string())
+        })?;
+        if end > total_len {
+            return Err(FormatError::Truncated {
+                context: "STF mipmap data",
+                needed: end,
+                available: total_len,
+            });
+        }
+        cursor = end;
+    }
+    let trailing_metadata_bytes = total_len.saturating_sub(cursor);
+
+    let meta = TextureMetadata {
+        container_kind: TextureContainerKind::Stf2,
+        width,
+        height,
+        depth,
+        array_size,
+        mip_count,
+        dxgi_format: layout.dxgi,
+        dxgi_name: layout.name,
+        stf_format: Some(fmt_byte),
+        is_srgb: layout.is_srgb,
+        is_3d,
+        is_block_compressed: layout.block_dim > 1,
+        trailing_metadata_bytes,
+    };
+    Ok(ParsedStf2Header {
+        meta,
+        layout,
+        per_elem_mip_sizes,
+    })
+}
+
+fn parse_stf2(data: &[u8]) -> Result<ParsedTexture<'_>, FormatError> {
+    let header = parse_stf2_header(data, data.len())?;
+    let array_size = header.meta.array_size as usize;
+
+    let mut mip_blocks_smallest_first: Vec<(&[u8], usize)> =
+        Vec::with_capacity(header.per_elem_mip_sizes.len());
+    let mut cursor = STF_HEADER_LEN;
+    for &slice_bytes in header.per_elem_mip_sizes.iter().rev() {
+        let sz = slice_bytes.checked_mul(array_size).ok_or_else(|| {
+            FormatError::InvalidData("STF mipmap array size overflow".to_string())
+        })?;
         if sz >= 0x1000 && (cursor & 0xF) != 0xC {
             let align_rem = cursor
                 .checked_add(4)
@@ -618,38 +723,42 @@ fn parse_stf2(data: &[u8]) -> Result<ParsedTexture<'_>, FormatError> {
                 available: data.len(),
             });
         }
-        smallest_first.push(&data[cursor..end]);
+        mip_blocks_smallest_first.push((&data[cursor..end], slice_bytes));
         cursor = end;
     }
-    smallest_first.reverse();
-    let trailing_metadata_bytes = data.len().saturating_sub(cursor);
+    mip_blocks_smallest_first.reverse();
 
-    let meta = TextureMetadata {
-        container_kind: TextureContainerKind::Stf2,
-        width,
-        height,
-        depth,
-        array_size,
-        mip_count,
-        dxgi_format: layout.dxgi,
-        dxgi_name: layout.name,
-        stf_format: Some(fmt_byte),
-        is_srgb: layout.is_srgb,
-        is_3d,
-        is_block_compressed: layout.block_dim > 1,
-        trailing_metadata_bytes,
-    };
+    // Transpose STF mip-major layout into DDS element-major layout (surfaces[elem][mip]).
+    let mip_count = mip_blocks_smallest_first.len();
+    let mut surfaces: Vec<Vec<&[u8]>> = (0..array_size)
+        .map(|_| Vec::with_capacity(mip_count))
+        .collect();
+    for (mip_block, slice_bytes) in mip_blocks_smallest_first {
+        for (elem, elem_mips) in surfaces.iter_mut().enumerate() {
+            let start = elem * slice_bytes;
+            elem_mips.push(&mip_block[start..start + slice_bytes]);
+        }
+    }
+
     Ok(ParsedTexture {
-        meta,
-        layout,
-        mip_slices: smallest_first,
+        meta: header.meta,
+        layout: header.layout,
+        surfaces,
     })
 }
 
-fn parse_dds(
+struct ParsedDdsHeader {
+    meta: TextureMetadata,
+    layout: DxgiLayout,
+    data_off: usize,
+    mip_sizes: Vec<usize>,
+}
+
+fn parse_dds_header(
     data: &[u8],
+    total_len: usize,
     container_kind: TextureContainerKind,
-) -> Result<ParsedTexture<'_>, FormatError> {
+) -> Result<ParsedDdsHeader, FormatError> {
     if data.len() < DDS_HEADER_LEN {
         return Err(FormatError::Truncated {
             context: "DDS header",
@@ -673,9 +782,12 @@ fn parse_dds(
     let caps2 = read_u32(112);
 
     let mut data_off = DDS_HEADER_LEN;
-    let is_cubemap = (caps2 & 0xFE00) == 0xFE00;
     let mut is_3d = (caps2 & 0x0020_0000) != 0;
-    let mut array_size: u32 = if is_cubemap { 6 } else { 1 };
+    let mut array_size: u32 = if (caps2 & 0x200) != 0 {
+        (caps2 & 0xFC00).count_ones().max(1)
+    } else {
+        1
+    };
 
     let mut dxgi_code = if (pf_flags & DDPF_FOURCC) != 0 && fourcc == FOURCC_DX10 {
         if data.len() < DDS_HEADER_LEN + DX10_HEADER_LEN {
@@ -688,12 +800,17 @@ fn parse_dds(
         data_off += DX10_HEADER_LEN;
         let fmt = read_u32(DDS_HEADER_LEN);
         let res_dim = read_u32(DDS_HEADER_LEN + 4);
-        let arr = read_u32(DDS_HEADER_LEN + 12);
+        let misc_flag = read_u32(DDS_HEADER_LEN + 8);
+        let dx10_arr = read_u32(DDS_HEADER_LEN + 12).max(1);
         if res_dim == 4 {
             is_3d = true;
-        }
-        if arr > array_size {
-            array_size = arr;
+            array_size = 1;
+        } else if (misc_flag & DDS_RESOURCE_MISC_TEXTURECUBE) != 0 {
+            array_size = dx10_arr.checked_mul(6).ok_or_else(|| {
+                FormatError::InvalidData("DDS DX10 cubemap array size overflow".to_string())
+            })?;
+        } else {
+            array_size = dx10_arr;
         }
         fmt
     } else if (pf_flags & DDPF_FOURCC) != 0 {
@@ -725,41 +842,34 @@ fn parse_dds(
     })?;
     let depth = if is_3d { raw_depth.max(1) } else { 1 };
 
-    let mut mip_slices = Vec::with_capacity((mip_count as usize).min(64));
-    let mut cursor = data_off;
+    let mut mip_sizes = Vec::with_capacity((mip_count as usize).min(64));
+    let mut per_elem_bytes = 0usize;
     let (mut mw, mut mh, mut md) = (width, height, depth);
     for level in 0..mip_count {
-        let Some(sz) = calc_mip_size(layout, mw, mh, md) else {
-            if level == 0 {
-                return Err(FormatError::InvalidData(
-                    "DDS mip 0 size overflow".to_string(),
-                ));
-            }
-            break;
-        };
-        let Some(end) = cursor.checked_add(sz) else {
-            if level == 0 {
-                return Err(FormatError::InvalidData(
-                    "DDS mip 0 offset overflow".to_string(),
-                ));
-            }
-            break;
-        };
-        if end > data.len() {
-            if level == 0 {
-                return Err(FormatError::Truncated {
-                    context: "DDS mip 0 pixel data",
-                    needed: end,
-                    available: data.len(),
-                });
-            }
-            break;
-        }
-        mip_slices.push(&data[cursor..end]);
-        cursor = end;
+        let sz = calc_mip_size(layout, mw, mh, md).ok_or_else(|| {
+            FormatError::InvalidData(format!("DDS mip {level} size overflow"))
+        })?;
+        per_elem_bytes = per_elem_bytes.checked_add(sz).ok_or_else(|| {
+            FormatError::InvalidData("DDS mip chain size overflow".to_string())
+        })?;
+        mip_sizes.push(sz);
         mw = (mw >> 1).max(1);
         mh = (mh >> 1).max(1);
         md = (md >> 1).max(1);
+    }
+
+    let total_pixel_bytes = per_elem_bytes
+        .checked_mul(array_size as usize)
+        .ok_or_else(|| FormatError::InvalidData("DDS array pixel size overflow".to_string()))?;
+    let needed = data_off
+        .checked_add(total_pixel_bytes)
+        .ok_or_else(|| FormatError::InvalidData("DDS data offset overflow".to_string()))?;
+    if needed > total_len {
+        return Err(FormatError::Truncated {
+            context: "DDS pixel data",
+            needed,
+            available: total_len,
+        });
     }
 
     let meta = TextureMetadata {
@@ -775,12 +885,38 @@ fn parse_dds(
         is_srgb: layout.is_srgb,
         is_3d,
         is_block_compressed: layout.block_dim > 1,
-        trailing_metadata_bytes: 0,
+        trailing_metadata_bytes: total_len.saturating_sub(needed),
     };
-    Ok(ParsedTexture {
+    Ok(ParsedDdsHeader {
         meta,
         layout,
-        mip_slices,
+        data_off,
+        mip_sizes,
+    })
+}
+
+fn parse_dds(
+    data: &[u8],
+    container_kind: TextureContainerKind,
+) -> Result<ParsedTexture<'_>, FormatError> {
+    let header = parse_dds_header(data, data.len(), container_kind)?;
+    let array_size = header.meta.array_size as usize;
+    let mut surfaces: Vec<Vec<&[u8]>> = Vec::with_capacity(array_size);
+    let mut cursor = header.data_off;
+    for _ in 0..array_size {
+        let mut elem_mips = Vec::with_capacity(header.mip_sizes.len());
+        for &sz in &header.mip_sizes {
+            let end = cursor + sz;
+            elem_mips.push(&data[cursor..end]);
+            cursor = end;
+        }
+        surfaces.push(elem_mips);
+    }
+
+    Ok(ParsedTexture {
+        meta: header.meta,
+        layout: header.layout,
+        surfaces,
     })
 }
 
@@ -849,11 +985,15 @@ fn legacy_bitmasks_to_dxgi(bits: u32, r: u32, g: u32, b: u32, a: u32) -> Option<
 
 fn assemble_dds_dx10(parsed: &ParsedTexture<'_>) -> Vec<u8> {
     let meta = &parsed.meta;
-    let pixel_bytes: usize = parsed.mip_slices.iter().map(|s| s.len()).sum();
+    let pixel_bytes: usize = parsed
+        .surfaces
+        .iter()
+        .flat_map(|elem| elem.iter())
+        .map(|s| s.len())
+        .sum();
     let mut out = Vec::with_capacity(DDS_HEADER_LEN + DX10_HEADER_LEN + pixel_bytes);
 
-    let mip0_size =
-        u32::try_from(parsed.mip_slices.first().map_or(0, |s| s.len())).unwrap_or(u32::MAX);
+    let mip0_size = u32::try_from(parsed.mip0().map_or(0, <[u8]>::len)).unwrap_or(u32::MAX);
     let dds_flags: u32 = 0x1
         | 0x2
         | 0x4
@@ -887,8 +1027,10 @@ fn assemble_dds_dx10(parsed: &ParsedTexture<'_>) -> Vec<u8> {
     out.extend_from_slice(&meta.array_size.max(1).to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
 
-    for mip in &parsed.mip_slices {
-        out.extend_from_slice(mip);
+    for elem in &parsed.surfaces {
+        for mip in elem {
+            out.extend_from_slice(mip);
+        }
     }
     out
 }
@@ -937,7 +1079,7 @@ fn decode_surface_to_rgba8(
         .ok_or_else(|| FormatError::InvalidData("texture dimensions overflow".to_string()))?;
 
     match dxgi {
-        28 | 29 | 30 => {
+        28..=30 => {
             let needed = check_src_bytes(pixels, 4, src.len(), "RGBA8 surface")?;
             let (_, mut dst) = alloc_rgba8_surface(width, height)?;
             dst.copy_from_slice(&src[..needed]);
@@ -960,8 +1102,8 @@ fn decode_surface_to_rgba8(
             check_src_bytes(pixels, 1, src.len(), "R8 surface")?;
             let (_, mut dst) = alloc_rgba8_surface(width, height)?;
             let signed = dxgi == 63 || dxgi == 64;
-            for i in 0..pixels {
-                let v = if signed { snorm8_to_u8(src[i] as i8) } else { src[i] };
+            for (i, &byte) in src.iter().enumerate().take(pixels) {
+                let v = if signed { snorm8_to_u8(byte as i8) } else { byte };
                 let d = i * 4;
                 if dxgi == 65 {
                     dst[d..d + 4].copy_from_slice(&[255, 255, 255, v]);
@@ -1530,14 +1672,14 @@ fn decode_bc7_block(block: &[u8], out: &mut [[u8; 4]; 16]) {
     }
 
     let mut idx1 = [0usize; 16];
-    for i in 0..16 {
+    for (i, slot) in idx1.iter_mut().enumerate() {
         let is_anchor = i == 0 || (info.subsets >= 2 && i == anchors[1]) || (info.subsets == 3 && i == anchors[2]);
         let nbits = if is_anchor {
             info.index_bits - 1
         } else {
             info.index_bits
         };
-        idx1[i] = br.read(nbits) as usize;
+        *slot = br.read(nbits) as usize;
     }
 
     let mut idx2 = [0usize; 16];

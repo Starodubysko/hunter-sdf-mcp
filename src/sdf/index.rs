@@ -320,6 +320,8 @@ pub(crate) fn save_cached_index(
         let mut w = BufWriter::with_capacity(1 << 20, file);
         encode_cache(&mut w, &stamp, header, dds_headers, index)?;
         w.flush()?;
+        let inner = w.into_inner().map_err(|e| e.into_error())?;
+        inner.sync_all()?;
         Ok(())
     })();
 
@@ -328,11 +330,55 @@ pub(crate) fn save_cached_index(
         return write_res;
     }
 
-    if target.exists() {
-        let _ = fs::remove_file(&target);
+    if let Err(err) = atomic_replace_file(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
     }
-    fs::rename(&tmp, &target)?;
     Ok(())
+}
+
+/// Atomically replaces `dst` with `src` without removing `dst` first.
+pub(crate) fn atomic_replace_file(src: &Path, dst: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MoveFileExW(
+                existing_file_name: *const u16,
+                new_file_name: *const u16,
+                flags: u32,
+            ) -> i32;
+        }
+        let mut src_wide: Vec<u16> = src.as_os_str().encode_wide().collect();
+        let mut dst_wide: Vec<u16> = dst.as_os_str().encode_wide().collect();
+        if src_wide.contains(&0) || dst_wide.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path contains interior NUL byte",
+            ));
+        }
+        src_wide.push(0);
+        dst_wide.push(0);
+        // SAFETY: Both slices are valid NUL-terminated UTF-16 paths.
+        let ok = unsafe {
+            MoveFileExW(
+                src_wide.as_ptr(),
+                dst_wide.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(src, dst)
+    }
 }
 
 fn cache_file_path(cache_dir: &Path, canonical_path: &str) -> PathBuf {
@@ -510,7 +556,11 @@ fn decode_cache(raw: &[u8], expected_stamp: &FileStamp) -> Option<CachedArchiveD
     let variant_u16 = r.u16()?;
     let flag1 = r.u8()?;
     let flag2 = r.u8()?;
-    let has_pkg_flag = r.u8()? != 0;
+    let has_pkg_flag = match r.u8()? {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
 
     let locale_cnt = r.checked_count(4)?;
     let mut locales = Vec::with_capacity(locale_cnt);
@@ -551,7 +601,11 @@ fn decode_cache(raw: &[u8], expected_stamp: &FileStamp) -> Option<CachedArchiveD
             return None;
         }
         let path = r.string_u32()?;
-        let has_hdr = r.u8()? != 0;
+        let has_hdr = match r.u8()? {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
         let header_index = if has_hdr { Some(r.u32()?) } else { None };
         let chunk_cnt = r.checked_count(36)?;
         let mut chunks = Vec::with_capacity(chunk_cnt);
@@ -560,7 +614,11 @@ fn decode_cache(raw: &[u8], expected_stamp: &FileStamp) -> Option<CachedArchiveD
             let offset = r.u64()?;
             let comp_size = r.u64()?;
             let uncomp_size = r.u64()?;
-            let is_encrypted = r.u8()? != 0;
+            let is_encrypted = match r.u8()? {
+                0 => false,
+                1 => true,
+                _ => return None,
+            };
             let flags = r.u8()?;
             let trailing_hash = r.u32()?;
             let page_cnt = r.checked_count(2)?;
@@ -588,9 +646,29 @@ fn decode_cache(raw: &[u8], expected_stamp: &FileStamp) -> Option<CachedArchiveD
     }
 
     let hash_cnt = r.checked_count(12)?;
+    if hash_cnt != entries.len() {
+        return None;
+    }
     let mut by_hash = Vec::with_capacity(hash_cnt);
+    let mut seen = vec![false; entries.len()];
+    let mut prev: Option<(u64, u32)> = None;
     for _ in 0..hash_cnt {
-        by_hash.push((r.u64()?, r.u32()?));
+        let hash = r.u64()?;
+        let id = r.u32()?;
+        if prev.is_some_and(|p| p >= (hash, id)) {
+            return None;
+        }
+        let idx = id as usize;
+        let entry = entries.get(idx)?;
+        if seen[idx] {
+            return None;
+        }
+        if hash != hash_normalized_path(entry.path()) {
+            return None;
+        }
+        seen[idx] = true;
+        prev = Some((hash, id));
+        by_hash.push((hash, id));
     }
 
     if r.pos != raw.len() {
@@ -709,7 +787,7 @@ fn glob_matches_ci(text: &str, pattern: &str) -> bool {
             star_pi = Some(pi);
             star_ti = ti;
         } else if pi < p.len()
-            && (p[pi] == b'?' || t[ti].to_ascii_lowercase() == p[pi].to_ascii_lowercase())
+            && (p[pi] == b'?' || t[ti].eq_ignore_ascii_case(&p[pi]))
         {
             ti += 1;
             pi += 1;

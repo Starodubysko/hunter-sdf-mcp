@@ -6,25 +6,31 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use serde::Serialize;
 use thiserror::Error;
 
 use crate::formats::{
     convert_to_dds, detect_format, export_gltf_embedded, export_obj, export_png_preview,
-    export_skeleton_json, inspect_material, inspect_model, inspect_texture, parse_model,
+    export_skeleton_json, inspect_material, inspect_model, inspect_texture_header, parse_model,
     BinaryValueFormat, BinaryValueNode, DetectedAssetFormat, FormatError, MaterialInfo,
     MaterialTextureBinding, ModelMetadata, RgbaChannelStats, TextureMetadata,
 };
+use crate::sdf::index::atomic_replace_file;
 use crate::sdf::{
-    discover_tocs as sdf_discover_tocs, ArchiveOptions, AssetKind, SdfArchive, SdfEntry, SdfError,
-    SearchQuery,
+    discover_tocs as sdf_discover_tocs, ArchiveOptions, AssetKind, ReaderError, SdfArchive,
+    SdfEntry, SdfError, SearchQuery, DEFAULT_MAX_ENTRY_BYTES,
 };
 
 const DEFAULT_SEARCH_LIMIT: usize = 50;
+const DEFAULT_ARCHIVE_CACHE_CAPACITY: usize = 8;
+const INSPECT_PEEK_BYTES: usize = 64 * 1024;
 const TOP_EXTENSIONS_LIMIT: usize = 25;
 const TEXT_PREVIEW_MAX_BYTES: usize = 2048;
+static EXPORT_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Errors raised by `HunterService` operations.
 #[derive(Debug, Error)]
@@ -55,6 +61,8 @@ pub struct ServiceConfig {
     keyfile_path: Option<PathBuf>,
     cache_dir: Option<PathBuf>,
     disk_cache: bool,
+    memory_cache_capacity: usize,
+    max_entry_bytes: usize,
 }
 
 impl Default for ServiceConfig {
@@ -76,6 +84,8 @@ impl ServiceConfig {
             keyfile_path,
             cache_dir,
             disk_cache: true,
+            memory_cache_capacity: DEFAULT_ARCHIVE_CACHE_CAPACITY,
+            max_entry_bytes: DEFAULT_MAX_ENTRY_BYTES,
         }
     }
 
@@ -104,6 +114,18 @@ impl ServiceConfig {
         self
     }
 
+    /// Sets maximum number of opened archives retained in memory (0 disables in-memory caching).
+    pub fn with_memory_cache_capacity(mut self, capacity: usize) -> Self {
+        self.memory_cache_capacity = capacity;
+        self
+    }
+
+    /// Sets the per-entry uncompressed memory budget used when extracting assets.
+    pub fn with_max_entry_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_entry_bytes = max_bytes;
+        self
+    }
+
     pub fn default_game_dir(&self) -> Option<&Path> {
         self.default_game_dir.as_deref()
     }
@@ -118,6 +140,14 @@ impl ServiceConfig {
 
     pub fn disk_cache(&self) -> bool {
         self.disk_cache
+    }
+
+    pub fn memory_cache_capacity(&self) -> usize {
+        self.memory_cache_capacity
+    }
+
+    pub fn max_entry_bytes(&self) -> usize {
+        self.max_entry_bytes
     }
 }
 
@@ -853,10 +883,91 @@ impl ExportModelReport {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TocFileStamp {
+    size: u64,
+    modified: Option<SystemTime>,
+}
+
+impl TocFileStamp {
+    fn from_path(path: &Path) -> io::Result<Self> {
+        let meta = fs::metadata(path)?;
+        Ok(Self {
+            size: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+}
+
+struct CachedArchiveEntry {
+    stamp: TocFileStamp,
+    archive: Arc<SdfArchive>,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct ArchiveCache {
+    entries: HashMap<String, CachedArchiveEntry>,
+    clock: u64,
+}
+
+impl ArchiveCache {
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn get_if_fresh(&mut self, key: &str, stamp: &TocFileStamp) -> Option<Arc<SdfArchive>> {
+        let stale = self.entries.get(key)?.stamp != *stamp;
+        if stale {
+            self.entries.remove(key);
+            return None;
+        }
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used = tick;
+        Some(Arc::clone(&entry.archive))
+    }
+
+    fn insert_lru(
+        &mut self,
+        key: String,
+        stamp: TocFileStamp,
+        archive: Arc<SdfArchive>,
+        capacity: usize,
+    ) {
+        if capacity == 0 {
+            self.entries.clear();
+            return;
+        }
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        self.entries.insert(
+            key,
+            CachedArchiveEntry {
+                stamp,
+                archive,
+                last_used: tick,
+            },
+        );
+        while self.entries.len() > capacity {
+            let Some(victim) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&victim);
+        }
+    }
+}
+
 /// Stateful service caching opened `SdfArchive` indices across calls.
 pub struct HunterService {
     config: ServiceConfig,
-    archives: RwLock<HashMap<String, Arc<SdfArchive>>>,
+    archives: Mutex<ArchiveCache>,
 }
 
 impl Default for HunterService {
@@ -875,13 +986,21 @@ impl HunterService {
     pub fn with_config(config: ServiceConfig) -> Self {
         Self {
             config,
-            archives: RwLock::new(HashMap::new()),
+            archives: Mutex::new(ArchiveCache::default()),
         }
     }
 
     /// Returns the active service configuration.
     pub fn config(&self) -> &ServiceConfig {
         &self.config
+    }
+
+    /// Returns the number of archives currently retained in the in-memory cache.
+    pub fn cached_archive_count(&self) -> usize {
+        self.archives
+            .lock()
+            .map(|guard| guard.len())
+            .unwrap_or(0)
     }
 
     /// Finds `.sdftoc` files inside `game_dir` or the configured default game directory.
@@ -1067,9 +1186,19 @@ impl HunterService {
     ) -> Result<InspectReport, ServiceError> {
         let archive = self.open_archive(toc_path)?;
         let entry = resolve_entry(&archive, target)?;
-        let payload = archive.read_entry_payload(entry)?;
-        let embedded_header_size = payload.header().map_or(0, |h| h.len());
-        let raw = payload.into_bytes();
+        let embedded_header_size = entry
+            .header_index()
+            .and_then(|idx| archive.dds_header(idx))
+            .map_or(0, <[u8]>::len);
+        let uncomp_usize = usize::try_from(entry.uncompressed_size())
+            .map_err(|_| ServiceError::Sdf(SdfError::Reader(ReaderError::SizeOverflow(entry.path().to_string()))))?;
+        let declared_assembled_size = embedded_header_size
+            .checked_add(uncomp_usize)
+            .ok_or_else(|| ServiceError::Sdf(SdfError::Reader(ReaderError::SizeOverflow(entry.path().to_string()))))?;
+
+        let prefix = archive.read_entry_prefix(entry, INSPECT_PEEK_BYTES)?;
+        let (details, decode_warning) =
+            classify_and_decode_entry(&archive, entry, &prefix, declared_assembled_size)?;
 
         let chunks = entry
             .chunks()
@@ -1094,8 +1223,6 @@ impl HunterService {
             })
             .collect();
 
-        let (details, decode_warning) = classify_and_decode(&raw);
-
         Ok(InspectReport {
             toc_path: path_to_string(archive.toc_path()),
             entry_id: entry.id(),
@@ -1104,7 +1231,7 @@ impl HunterService {
             extension: entry.extension().map(str::to_owned),
             uncompressed_size: entry.uncompressed_size(),
             compressed_size: entry.compressed_size(),
-            assembled_size: raw.len(),
+            assembled_size: declared_assembled_size,
             is_encrypted: entry.is_encrypted(),
             header_index: entry.header_index(),
             embedded_header_size,
@@ -1124,10 +1251,12 @@ impl HunterService {
     ) -> Result<ExtractRawReport, ServiceError> {
         let archive = self.open_archive(toc_path)?;
         let entry = resolve_entry(&archive, target)?;
-        let payload = archive.read_entry_payload(entry)?;
-        let embedded_header_bytes = payload.header().map_or(0, |h| h.len());
-        let chunk_count = payload.chunks().len();
-        let raw = payload.into_bytes();
+        let embedded_header_bytes = entry
+            .header_index()
+            .and_then(|idx| archive.dds_header(idx))
+            .map_or(0, <[u8]>::len);
+        let chunk_count = entry.chunks().len();
+        let raw = archive.read_entry_raw(entry)?;
 
         let use_dir = match preserve_path {
             Some(flag) => flag,
@@ -1139,7 +1268,7 @@ impl HunterService {
             out_path_or_dir.to_path_buf()
         };
 
-        write_bytes(&dest, &raw)?;
+        write_bytes_atomic(&dest, &raw)?;
 
         Ok(ExtractRawReport {
             toc_path: path_to_string(archive.toc_path()),
@@ -1165,33 +1294,25 @@ impl HunterService {
         let entry = resolve_entry(&archive, target)?;
         let raw = archive.read_entry_raw(entry)?;
 
-        let meta = inspect_texture(&raw)?;
+        let meta = inspect_texture_header(&raw, raw.len())?;
         let stem_base = build_export_base(out_dir, entry.path(), preserve_path)?;
-        let mut files_written = Vec::new();
+        let mut pending: Vec<(&str, PathBuf, Vec<u8>)> = Vec::new();
         let mut channel_stats = None;
 
         if matches!(format, TextureExportFormat::Dds | TextureExportFormat::Both) {
             let dds_bytes = convert_to_dds(&raw)?;
             let dds_path = with_suffix(&stem_base, ".dds");
-            write_bytes(&dds_path, &dds_bytes)?;
-            files_written.push(ExportedFile {
-                format: "dds".to_string(),
-                path: path_to_string(&dds_path),
-                bytes: dds_bytes.len(),
-            });
+            pending.push(("dds", dds_path, dds_bytes));
         }
 
         if matches!(format, TextureExportFormat::Png | TextureExportFormat::Both) {
             let (png_bytes, _, stats) = export_png_preview(&raw, None)?;
             let png_path = with_suffix(&stem_base, ".png");
-            write_bytes(&png_path, &png_bytes)?;
             channel_stats = Some(stats);
-            files_written.push(ExportedFile {
-                format: "png".to_string(),
-                path: path_to_string(&png_path),
-                bytes: png_bytes.len(),
-            });
+            pending.push(("png", png_path, png_bytes));
         }
+
+        let files_written = commit_staged_exports(pending)?;
 
         Ok(ExportTextureReport {
             toc_path: path_to_string(archive.toc_path()),
@@ -1225,28 +1346,18 @@ impl HunterService {
         let model = parse_model(&raw)?;
         let meta = model.metadata();
         let stem_base = build_export_base(out_dir, entry.path(), preserve_path)?;
-        let mut files_written = Vec::new();
+        let mut pending: Vec<(&str, PathBuf, Vec<u8>)> = Vec::new();
 
         if matches!(format, ModelExportFormat::Obj | ModelExportFormat::All) {
             let obj_text = export_obj(&model);
             let obj_path = with_suffix(&stem_base, ".obj");
-            write_bytes(&obj_path, obj_text.as_bytes())?;
-            files_written.push(ExportedFile {
-                format: "obj".to_string(),
-                path: path_to_string(&obj_path),
-                bytes: obj_text.len(),
-            });
+            pending.push(("obj", obj_path, obj_text.into_bytes()));
         }
 
         if matches!(format, ModelExportFormat::Gltf | ModelExportFormat::All) {
             let gltf_text = export_gltf_embedded(&model)?;
             let gltf_path = with_suffix(&stem_base, ".gltf");
-            write_bytes(&gltf_path, gltf_text.as_bytes())?;
-            files_written.push(ExportedFile {
-                format: "gltf".to_string(),
-                path: path_to_string(&gltf_path),
-                bytes: gltf_text.len(),
-            });
+            pending.push(("gltf", gltf_path, gltf_text.into_bytes()));
         }
 
         if matches!(
@@ -1255,13 +1366,10 @@ impl HunterService {
         ) {
             let skel_json = export_skeleton_json(&model)?;
             let skel_path = with_suffix(&stem_base, ".skeleton.json");
-            write_bytes(&skel_path, skel_json.as_bytes())?;
-            files_written.push(ExportedFile {
-                format: "skeleton".to_string(),
-                path: path_to_string(&skel_path),
-                bytes: skel_json.len(),
-            });
+            pending.push(("skeleton", skel_path, skel_json.into_bytes()));
         }
+
+        let files_written = commit_staged_exports(pending)?;
 
         Ok(ExportModelReport {
             toc_path: path_to_string(archive.toc_path()),
@@ -1279,14 +1387,20 @@ impl HunterService {
     fn open_archive(&self, requested: &Path) -> Result<Arc<SdfArchive>, ServiceError> {
         let resolved = self.resolve_single_toc(requested)?;
         let key = cache_key(&resolved);
+        let stamp = TocFileStamp::from_path(&resolved)?;
+        let mem_cap = self.config.memory_cache_capacity;
 
-        if let Ok(guard) = self.archives.read() {
-            if let Some(existing) = guard.get(&key) {
-                return Ok(Arc::clone(existing));
+        if mem_cap > 0 {
+            if let Ok(mut guard) = self.archives.lock() {
+                if let Some(existing) = guard.get_if_fresh(&key, &stamp) {
+                    return Ok(existing);
+                }
             }
         }
 
-        let mut opts = ArchiveOptions::new().with_disk_cache(self.config.disk_cache);
+        let mut opts = ArchiveOptions::new()
+            .with_disk_cache(self.config.disk_cache)
+            .with_max_entry_bytes(self.config.max_entry_bytes);
         if let Some(dll) = &self.config.oodle_dll {
             opts = opts.with_oodle_dll(dll);
         }
@@ -1298,8 +1412,10 @@ impl HunterService {
         }
 
         let archive = Arc::new(SdfArchive::open_with_options(&resolved, opts)?);
-        if let Ok(mut guard) = self.archives.write() {
-            guard.insert(key, Arc::clone(&archive));
+        if mem_cap > 0 {
+            if let Ok(mut guard) = self.archives.lock() {
+                guard.insert_lru(key, stamp, Arc::clone(&archive), mem_cap);
+            }
         }
         Ok(archive)
     }
@@ -1398,60 +1514,91 @@ fn resolve_entry<'a>(
     }
 }
 
-fn classify_and_decode(raw: &[u8]) -> (InspectDetails, Option<String>) {
-    match detect_format(raw) {
-        DetectedAssetFormat::Texture => match inspect_texture(raw) {
-            Ok(meta) => (InspectDetails::Texture(meta), None),
-            Err(err) => (
-                InspectDetails::Binary(make_binary_summary(raw)),
+fn classify_and_decode_entry(
+    archive: &SdfArchive,
+    entry: &SdfEntry,
+    prefix: &[u8],
+    declared_len: usize,
+) -> Result<(InspectDetails, Option<String>), ServiceError> {
+    match detect_format(prefix) {
+        DetectedAssetFormat::Texture => match inspect_texture_header(prefix, declared_len) {
+            Ok(meta) => Ok((InspectDetails::Texture(meta), None)),
+            Err(err) => Ok((
+                InspectDetails::Binary(make_binary_summary(prefix, declared_len)),
                 Some(err.to_string()),
-            ),
+            )),
         },
-        DetectedAssetFormat::Model => match inspect_model(raw) {
-            Ok(meta) => (InspectDetails::Model(meta), None),
-            Err(err) => (
-                InspectDetails::Binary(make_binary_summary(raw)),
-                Some(err.to_string()),
-            ),
-        },
-        DetectedAssetFormat::Material => match inspect_material(raw) {
-            Ok(info) => (
-                InspectDetails::Material(MaterialInspectSummary::from_info(&info)),
-                None,
-            ),
-            Err(err) => (
-                InspectDetails::Binary(make_binary_summary(raw)),
-                Some(err.to_string()),
-            ),
-        },
-        DetectedAssetFormat::Text => (InspectDetails::Text(make_text_summary(raw)), None),
-        DetectedAssetFormat::Binary => (InspectDetails::Binary(make_binary_summary(raw)), None),
+        DetectedAssetFormat::Model => {
+            let owned;
+            let raw = if declared_len <= prefix.len() {
+                prefix
+            } else {
+                owned = archive.read_entry_raw(entry)?;
+                &owned
+            };
+            match inspect_model(raw) {
+                Ok(meta) => Ok((InspectDetails::Model(meta), None)),
+                Err(err) => Ok((
+                    InspectDetails::Binary(make_binary_summary(raw, raw.len())),
+                    Some(err.to_string()),
+                )),
+            }
+        }
+        DetectedAssetFormat::Material => {
+            let owned;
+            let raw = if declared_len <= prefix.len() {
+                prefix
+            } else {
+                owned = archive.read_entry_raw(entry)?;
+                &owned
+            };
+            match inspect_material(raw) {
+                Ok(info) => Ok((
+                    InspectDetails::Material(MaterialInspectSummary::from_info(&info)),
+                    None,
+                )),
+                Err(err) => Ok((
+                    InspectDetails::Binary(make_binary_summary(raw, raw.len())),
+                    Some(err.to_string()),
+                )),
+            }
+        }
+        DetectedAssetFormat::Text => Ok((
+            InspectDetails::Text(make_text_summary(prefix, declared_len)),
+            None,
+        )),
+        DetectedAssetFormat::Binary => Ok((
+            InspectDetails::Binary(make_binary_summary(prefix, declared_len)),
+            None,
+        )),
     }
 }
 
-fn make_text_summary(raw: &[u8]) -> TextInspectSummary {
-    let text = String::from_utf8_lossy(raw);
+fn make_text_summary(sample: &[u8], total_byte_len: usize) -> TextInspectSummary {
+    let text = String::from_utf8_lossy(sample);
     let line_count = text.lines().count();
-    let truncated = text.len() > TEXT_PREVIEW_MAX_BYTES;
-    let preview = if truncated {
+    let truncated = total_byte_len > sample.len() || text.len() > TEXT_PREVIEW_MAX_BYTES;
+    let preview = if text.len() > TEXT_PREVIEW_MAX_BYTES {
         let mut end = TEXT_PREVIEW_MAX_BYTES;
         while end > 0 && !text.is_char_boundary(end) {
             end -= 1;
         }
         format!("{}...", &text[..end])
+    } else if total_byte_len > sample.len() {
+        format!("{text}...")
     } else {
         text.into_owned()
     };
     TextInspectSummary {
-        byte_len: raw.len(),
+        byte_len: total_byte_len,
         line_count,
         truncated,
         preview,
     }
 }
 
-fn make_binary_summary(raw: &[u8]) -> BinaryInspectSummary {
-    let head = &raw[..raw.len().min(16)];
+fn make_binary_summary(sample: &[u8], total_byte_len: usize) -> BinaryInspectSummary {
+    let head = &sample[..sample.len().min(16)];
     let mut magic_hex = String::with_capacity(head.len() * 2);
     let mut magic_ascii = String::with_capacity(head.len());
     for &b in head {
@@ -1465,7 +1612,7 @@ fn make_binary_summary(raw: &[u8]) -> BinaryInspectSummary {
         magic_ascii.push(ch);
     }
     BinaryInspectSummary {
-        byte_len: raw.len(),
+        byte_len: total_byte_len,
         magic_hex,
         magic_ascii,
     }
@@ -1610,6 +1757,23 @@ fn sanitize_filename_segment(segment: &str) -> String {
         .collect()
 }
 
+fn short_path_hash(virtual_path: &str) -> u32 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+    let trimmed = virtual_path.trim_start_matches(['/', '\\']);
+    let mut hash = FNV_OFFSET;
+    for &b in trimmed.as_bytes() {
+        let norm = if b == b'\\' {
+            b'/'
+        } else {
+            b.to_ascii_lowercase()
+        };
+        hash ^= norm as u64;
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    (hash ^ (hash >> 32)) as u32
+}
+
 fn build_export_base(
     out_dir: &Path,
     virtual_path: &str,
@@ -1635,7 +1799,8 @@ fn build_export_base(
         }
         Ok(dir.join(stem))
     } else {
-        Ok(out_dir.join(stem))
+        let suffix = short_path_hash(virtual_path);
+        Ok(out_dir.join(format!("{stem}_{suffix:08x}")))
     }
 }
 
@@ -1645,13 +1810,46 @@ fn with_suffix(base: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn write_bytes(dest: &Path, data: &[u8]) -> Result<(), ServiceError> {
+fn commit_staged_exports(
+    pending: Vec<(&str, PathBuf, Vec<u8>)>,
+) -> Result<Vec<ExportedFile>, ServiceError> {
+    let mut written = Vec::with_capacity(pending.len());
+    for (format, dest, bytes) in pending {
+        write_bytes_atomic(&dest, &bytes)?;
+        written.push(ExportedFile {
+            format: format.to_string(),
+            path: path_to_string(&dest),
+            bytes: bytes.len(),
+        });
+    }
+    Ok(written)
+}
+
+fn write_bytes_atomic(dest: &Path, data: &[u8]) -> Result<(), ServiceError> {
     if let Some(parent) = dest.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
         }
     }
-    fs::write(dest, data)?;
+    let seq = EXPORT_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_os = dest.as_os_str().to_os_string();
+    tmp_os.push(format!(".tmp.{}.{seq}", std::process::id()));
+    let tmp = PathBuf::from(tmp_os);
+    let write_res = (|| -> io::Result<()> {
+        use std::io::Write;
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(ServiceError::Io(err));
+    }
+    if let Err(err) = atomic_replace_file(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(ServiceError::Io(err));
+    }
     Ok(())
 }
 
@@ -1734,8 +1932,15 @@ mod tests {
     #[test]
     fn build_export_base_respects_preserve_path_and_rejects_traversal() {
         let out = Path::new("out_root");
-        let flat = build_export_base(out, "a/b/tex.dds", false).expect("flat export base");
-        assert_eq!(flat, out.join("tex"));
+        let flat_a = build_export_base(out, "a/b/tex.dds", false).expect("flat export base a");
+        let flat_b = build_export_base(out, "c/d/tex.dds", false).expect("flat export base b");
+        assert_eq!(flat_a.parent(), Some(out));
+        assert_eq!(flat_b.parent(), Some(out));
+        assert_ne!(flat_a, flat_b);
+        assert_eq!(
+            flat_a,
+            build_export_base(out, "a/b/tex.dds", false).expect("flat export deterministic")
+        );
 
         let nested = build_export_base(out, "a/b/tex.dds", true).expect("nested export base");
         assert_eq!(nested, out.join("a").join("b").join("tex"));
@@ -1747,14 +1952,13 @@ mod tests {
 
     #[test]
     fn discover_tocs_requires_explicit_or_env_game_dir() {
-        let cfg = ServiceConfig {
+        let cfg = ServiceConfig::from_env()
+            .with_disk_cache(false)
+            .with_memory_cache_capacity(0);
+        let service = HunterService::with_config(ServiceConfig {
             default_game_dir: None,
-            oodle_dll: None,
-            keyfile_path: None,
-            cache_dir: None,
-            disk_cache: false,
-        };
-        let service = HunterService::with_config(cfg);
+            ..cfg
+        });
         let err = service
             .discover_tocs(None)
             .expect_err("missing game dir should fail");

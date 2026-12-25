@@ -5,13 +5,14 @@
 use std::fs;
 use std::io::{self, BufRead, BufWriter, Write};
 use std::path::{Component, Path, PathBuf};
-use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::RwLock;
 
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use thiserror::Error;
 
+use crate::sdf::index::atomic_replace_file;
 use crate::sdf::AssetKind;
 use crate::service::{
     EntrySelector, HunterService, ModelExportFormat, SearchMode, SearchOptions,
@@ -23,16 +24,36 @@ const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 const SERVER_NAME: &str = "hunter-mcp";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+const MAX_MCP_LINE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_BATCH_SIZE: usize = 1024;
 
 const ERR_PARSE: i64 = -32700;
 const ERR_INVALID_REQUEST: i64 = -32600;
 const ERR_METHOD_NOT_FOUND: i64 = -32601;
 const ERR_INVALID_PARAMS: i64 = -32602;
 
+enum LineRead {
+    Eof,
+    Line,
+    TooLong,
+}
+
+enum ToolCallError {
+    InvalidParams(String),
+    Execution(String),
+}
+
+impl From<String> for ToolCallError {
+    fn from(msg: String) -> Self {
+        Self::Execution(msg)
+    }
+}
+
 /// Stdio JSON-RPC 2.0 MCP server backed by a cached `HunterService`.
 pub struct McpServer {
     service: HunterService,
     verbose: bool,
+    negotiated_protocol: RwLock<Option<&'static str>>,
 }
 
 impl McpServer {
@@ -41,7 +62,11 @@ impl McpServer {
         let verbose = std::env::var("HUNTER_MCP_LOG")
             .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
             .unwrap_or(false);
-        Self { service, verbose }
+        Self {
+            service,
+            verbose,
+            negotiated_protocol: RwLock::new(None),
+        }
     }
 
     /// Sets diagnostic logging to `stderr`.
@@ -64,21 +89,46 @@ impl McpServer {
 
     /// Runs the newline-delimited JSON-RPC loop against arbitrary reader/writer streams.
     pub fn run_io<R: BufRead, W: Write>(&self, mut reader: R, mut writer: W) -> io::Result<()> {
-        let mut line = String::new();
+        let mut line_buf = Vec::new();
         loop {
-            line.clear();
-            let n = reader.read_line(&mut line)?;
-            if n == 0 {
-                break;
-            }
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Some(response) = self.handle_line(trimmed) {
-                writer.write_all(response.as_bytes())?;
-                writer.write_all(b"\n")?;
-                writer.flush()?;
+            match read_bounded_line(&mut reader, &mut line_buf, MAX_MCP_LINE_BYTES)? {
+                LineRead::Eof => break,
+                LineRead::TooLong => {
+                    let resp = error_response(
+                        Value::Null,
+                        ERR_INVALID_REQUEST,
+                        format!("Invalid Request: line exceeds {MAX_MCP_LINE_BYTES} bytes"),
+                    );
+                    writer.write_all(resp.as_bytes())?;
+                    writer.write_all(b"\n")?;
+                    writer.flush()?;
+                }
+                LineRead::Line => {
+                    let trimmed = trim_ascii_whitespace(&line_buf);
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let line = match std::str::from_utf8(trimmed) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            self.log_err(&format!("invalid UTF-8 line: {err}"));
+                            let resp = error_response(
+                                Value::Null,
+                                ERR_PARSE,
+                                format!("Parse error: invalid UTF-8: {err}"),
+                            );
+                            writer.write_all(resp.as_bytes())?;
+                            writer.write_all(b"\n")?;
+                            writer.flush()?;
+                            continue;
+                        }
+                    };
+                    if let Some(response) = self.handle_line(line) {
+                        writer.write_all(response.as_bytes())?;
+                        writer.write_all(b"\n")?;
+                        writer.flush()?;
+                    }
+                }
             }
         }
         Ok(())
@@ -98,8 +148,51 @@ impl McpServer {
         self.handle_value(&parsed).map(|v| v.to_string())
     }
 
-    /// Processes a parsed JSON-RPC message and returns an optional response `Value`.
+    /// Processes a parsed JSON-RPC message (or batch array) and returns an optional response `Value`.
     pub fn handle_value(&self, msg: &Value) -> Option<Value> {
+        if let Value::Array(items) = msg {
+            let negotiated = self
+                .negotiated_protocol
+                .read()
+                .ok()
+                .and_then(|g| *g);
+            if negotiated == Some("2025-06-18") {
+                return Some(error_value(
+                    Value::Null,
+                    ERR_INVALID_REQUEST,
+                    "Invalid Request: JSON-RPC batching is not supported in protocol version 2025-06-18",
+                ));
+            }
+            if items.is_empty() {
+                return Some(error_value(
+                    Value::Null,
+                    ERR_INVALID_REQUEST,
+                    "Invalid Request: empty batch",
+                ));
+            }
+            if items.len() > MAX_BATCH_SIZE {
+                return Some(error_value(
+                    Value::Null,
+                    ERR_INVALID_REQUEST,
+                    "Invalid Request: batch size limit exceeded",
+                ));
+            }
+            let mut responses = Vec::new();
+            for item in items {
+                if let Some(resp) = self.handle_single_value(item) {
+                    responses.push(resp);
+                }
+            }
+            return if responses.is_empty() {
+                None
+            } else {
+                Some(Value::Array(responses))
+            };
+        }
+        self.handle_single_value(msg)
+    }
+
+    fn handle_single_value(&self, msg: &Value) -> Option<Value> {
         let obj = match msg.as_object() {
             Some(obj) => obj,
             None => {
@@ -111,27 +204,31 @@ impl McpServer {
             }
         };
 
-        let id = obj.get("id").cloned();
-        let is_notification = id.is_none();
+        let req_id = if let Some(id_val) = obj.get("id") {
+            if !is_valid_request_id(id_val) {
+                return Some(error_value(
+                    Value::Null,
+                    ERR_INVALID_REQUEST,
+                    "Invalid Request: id must be a string or integer",
+                ));
+            }
+            Some(id_val.clone())
+        } else {
+            None
+        };
 
         let version = obj.get("jsonrpc").and_then(Value::as_str);
         if version != Some(JSONRPC_VERSION) {
-            if is_notification {
-                return None;
-            }
             return Some(error_value(
-                id.unwrap_or(Value::Null),
+                req_id.unwrap_or(Value::Null),
                 ERR_INVALID_REQUEST,
                 "Invalid Request: jsonrpc must be \"2.0\"",
             ));
         }
 
         let Some(method) = obj.get("method").and_then(Value::as_str) else {
-            if is_notification {
-                return None;
-            }
             return Some(error_value(
-                id.unwrap_or(Value::Null),
+                req_id.unwrap_or(Value::Null),
                 ERR_INVALID_REQUEST,
                 "Invalid Request: missing string method",
             ));
@@ -139,16 +236,41 @@ impl McpServer {
 
         let params = obj.get("params");
 
-        if is_notification {
+        let Some(req_id) = req_id else {
             self.handle_notification(method);
             return None;
-        }
+        };
 
-        let req_id = id.unwrap_or(Value::Null);
         match method {
-            "initialize" => Some(ok_value(req_id, handle_initialize(params))),
-            "ping" => Some(ok_value(req_id, json!({}))),
-            "tools/list" => Some(ok_value(req_id, json!({ "tools": tool_definitions() }))),
+            "initialize" => Some(self.handle_initialize(req_id, params)),
+            "ping" => match params {
+                None | Some(Value::Object(_)) => Some(ok_value(req_id, json!({}))),
+                Some(_) => Some(error_value(
+                    req_id,
+                    ERR_INVALID_PARAMS,
+                    "Invalid params: ping expects an object or omitted params",
+                )),
+            },
+            "tools/list" => match params {
+                None => Some(ok_value(req_id, json!({ "tools": tool_definitions() }))),
+                Some(Value::Object(map)) => {
+                    if let Some(cursor) = map.get("cursor") {
+                        if !cursor.is_string() {
+                            return Some(error_value(
+                                req_id,
+                                ERR_INVALID_PARAMS,
+                                "Invalid params: \"cursor\" must be a string",
+                            ));
+                        }
+                    }
+                    Some(ok_value(req_id, json!({ "tools": tool_definitions() })))
+                }
+                Some(_) => Some(error_value(
+                    req_id,
+                    ERR_INVALID_PARAMS,
+                    "Invalid params: tools/list expects an object or omitted params",
+                )),
+            },
             "tools/call" => Some(self.handle_tools_call(req_id, params)),
             _ => Some(error_value(
                 req_id,
@@ -156,6 +278,81 @@ impl McpServer {
                 format!("Method not found: {method}"),
             )),
         }
+    }
+
+    fn handle_initialize(&self, req_id: Value, params: Option<&Value>) -> Value {
+        let Some(params_obj) = params.and_then(Value::as_object) else {
+            return error_value(
+                req_id,
+                ERR_INVALID_PARAMS,
+                "Invalid params: initialize requires an object with protocolVersion, capabilities and clientInfo",
+            );
+        };
+
+        let Some(requested) = params_obj
+            .get("protocolVersion")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return error_value(
+                req_id,
+                ERR_INVALID_PARAMS,
+                "Invalid params: missing non-empty string \"protocolVersion\"",
+            );
+        };
+
+        if !params_obj.get("capabilities").is_some_and(Value::is_object) {
+            return error_value(
+                req_id,
+                ERR_INVALID_PARAMS,
+                "Invalid params: missing object field \"capabilities\"",
+            );
+        }
+
+        let Some(client_info) = params_obj.get("clientInfo").and_then(Value::as_object) else {
+            return error_value(
+                req_id,
+                ERR_INVALID_PARAMS,
+                "Invalid params: missing object field \"clientInfo\"",
+            );
+        };
+        if !client_info
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+            || !client_info.get("version").is_some_and(Value::is_string)
+        {
+            return error_value(
+                req_id,
+                ERR_INVALID_PARAMS,
+                "Invalid params: \"clientInfo\" requires non-empty string \"name\" and string \"version\"",
+            );
+        }
+
+        let negotiated = SUPPORTED_PROTOCOL_VERSIONS
+            .iter()
+            .copied()
+            .find(|&ver| ver == requested)
+            .unwrap_or(DEFAULT_PROTOCOL_VERSION);
+
+        if let Ok(mut guard) = self.negotiated_protocol.write() {
+            *guard = Some(negotiated);
+        }
+
+        ok_value(
+            req_id,
+            json!({
+                "protocolVersion": negotiated,
+                "capabilities": {
+                    "tools": {}
+                },
+                "serverInfo": {
+                    "name": SERVER_NAME,
+                    "version": SERVER_VERSION
+                },
+                "instructions": "Inspect, search, extract and export Snowdrop .sdftoc/.sdfdata assets including textures, MMB models, skeletons and binary materials."
+            }),
+        )
     }
 
     fn handle_notification(&self, method: &str) {
@@ -183,12 +380,13 @@ impl McpServer {
 
         let empty_map = Map::new();
         let args = match params_obj.get("arguments") {
-            None | Some(Value::Null) => &empty_map,
+            None => &empty_map,
             Some(Value::Object(map)) => map,
             Some(_) => {
-                return ok_value(
+                return error_value(
                     req_id,
-                    tool_error("Invalid arguments: expected a JSON object"),
+                    ERR_INVALID_PARAMS,
+                    "Invalid params: \"arguments\" must be a JSON object",
                 );
             }
         };
@@ -212,7 +410,10 @@ impl McpServer {
 
         match outcome {
             Ok(data) => ok_value(req_id, tool_ok(data)),
-            Err(message) => {
+            Err(ToolCallError::InvalidParams(message)) => {
+                error_value(req_id, ERR_INVALID_PARAMS, message)
+            }
+            Err(ToolCallError::Execution(message)) => {
                 if self.verbose {
                     self.log_err(&format!("tool error ({name}): {message}"));
                 }
@@ -221,25 +422,40 @@ impl McpServer {
         }
     }
 
-    fn call_discover_tocs(&self, args: &Map<String, Value>) -> Result<Value, String> {
+    fn call_discover_tocs(&self, args: &Map<String, Value>) -> Result<Value, ToolCallError> {
+        reject_unknown_keys(args, &["game_dir"])?;
         let game_dir = optional_string(args, "game_dir")?;
         let report = self
             .service
             .discover_tocs(game_dir.as_deref().map(Path::new))
-            .map_err(|e| e.to_string())?;
-        to_json_value(&report)
+            .map_err(|e| ToolCallError::Execution(e.to_string()))?;
+        Ok(to_json_value(&report)?)
     }
 
-    fn call_toc_stats(&self, args: &Map<String, Value>) -> Result<Value, String> {
+    fn call_toc_stats(&self, args: &Map<String, Value>) -> Result<Value, ToolCallError> {
+        reject_unknown_keys(args, &["toc_path"])?;
         let toc_path = required_string(args, "toc_path")?;
         let report = self
             .service
             .toc_stats(Path::new(&toc_path))
-            .map_err(|e| e.to_string())?;
-        to_json_value(&report)
+            .map_err(|e| ToolCallError::Execution(e.to_string()))?;
+        Ok(to_json_value(&report)?)
     }
 
-    fn call_search(&self, args: &Map<String, Value>) -> Result<Value, String> {
+    fn call_search(&self, args: &Map<String, Value>) -> Result<Value, ToolCallError> {
+        reject_unknown_keys(
+            args,
+            &[
+                "toc_path",
+                "game_dir",
+                "pattern",
+                "mode",
+                "extension",
+                "kind",
+                "offset",
+                "limit",
+            ],
+        )?;
         let mut opts = SearchOptions::new();
 
         if let Some(toc_path) = optional_string(args, "toc_path")? {
@@ -252,14 +468,14 @@ impl McpServer {
             opts = opts.with_pattern(pattern);
         }
         if let Some(mode_str) = optional_string(args, "mode")? {
-            let mode = SearchMode::from_str(&mode_str)?;
+            let mode = parse_search_mode_strict(&mode_str)?;
             opts = opts.with_mode(mode);
         }
         if let Some(ext) = optional_string(args, "extension")? {
             opts = opts.with_extension(ext);
         }
         if let Some(kind_str) = optional_string(args, "kind")? {
-            let kind = AssetKind::from_str(&kind_str)?;
+            let kind = parse_asset_kind_strict(&kind_str)?;
             opts = opts.with_kind(kind);
         }
         if let Some(offset) = optional_usize(args, "offset")? {
@@ -267,29 +483,36 @@ impl McpServer {
         }
         if let Some(limit) = optional_usize(args, "limit")? {
             if limit == 0 {
-                return Err("argument \"limit\" must be >= 1".to_string());
+                return Err(ToolCallError::InvalidParams(
+                    "argument \"limit\" must be >= 1".to_string(),
+                ));
             }
             opts = opts.with_limit(limit);
         }
 
-        let report = self.service.search(&opts).map_err(|e| e.to_string())?;
-        to_json_value(&report)
+        let report = self
+            .service
+            .search(&opts)
+            .map_err(|e| ToolCallError::Execution(e.to_string()))?;
+        Ok(to_json_value(&report)?)
     }
 
-    fn call_inspect(&self, args: &Map<String, Value>) -> Result<Value, String> {
+    fn call_inspect(&self, args: &Map<String, Value>) -> Result<Value, ToolCallError> {
+        reject_unknown_keys(args, &["toc_path", "entry"])?;
         let toc_path = required_string(args, "toc_path")?;
         let target = required_entry_selector(args)?;
         let report = self
             .service
             .inspect(Path::new(&toc_path), &target)
-            .map_err(|e| e.to_string())?;
-        to_json_value(&report)
+            .map_err(|e| ToolCallError::Execution(e.to_string()))?;
+        Ok(to_json_value(&report)?)
     }
 
-    fn call_extract_raw(&self, args: &Map<String, Value>) -> Result<Value, String> {
+    fn call_extract_raw(&self, args: &Map<String, Value>) -> Result<Value, ToolCallError> {
+        reject_unknown_keys(args, &["toc_path", "entry", "out_path", "preserve_path"])?;
         let toc_path = required_string(args, "toc_path")?;
         let target = required_entry_selector(args)?;
-        let out_path = required_string_any(args, &["out_path", "out_path_or_dir", "out_dir", "output"])?;
+        let out_path = required_string(args, "out_path")?;
         let preserve_path = optional_bool(args, "preserve_path")?;
 
         let report = self
@@ -300,16 +523,20 @@ impl McpServer {
                 Path::new(&out_path),
                 preserve_path,
             )
-            .map_err(|e| e.to_string())?;
-        to_json_value(&report)
+            .map_err(|e| ToolCallError::Execution(e.to_string()))?;
+        Ok(to_json_value(&report)?)
     }
 
-    fn call_export_texture(&self, args: &Map<String, Value>) -> Result<Value, String> {
+    fn call_export_texture(&self, args: &Map<String, Value>) -> Result<Value, ToolCallError> {
+        reject_unknown_keys(
+            args,
+            &["toc_path", "entry", "out_dir", "format", "preserve_path"],
+        )?;
         let toc_path = required_string(args, "toc_path")?;
         let target = required_entry_selector(args)?;
         let out_dir = required_string(args, "out_dir")?;
         let format = match optional_string(args, "format")? {
-            Some(s) => TextureExportFormat::from_str(&s)?,
+            Some(s) => parse_texture_format_strict(&s)?,
             None => TextureExportFormat::Both,
         };
         let preserve_path = optional_bool(args, "preserve_path")?.unwrap_or(false);
@@ -323,16 +550,20 @@ impl McpServer {
                 format,
                 preserve_path,
             )
-            .map_err(|e| e.to_string())?;
-        to_json_value(&report)
+            .map_err(|e| ToolCallError::Execution(e.to_string()))?;
+        Ok(to_json_value(&report)?)
     }
 
-    fn call_export_model(&self, args: &Map<String, Value>) -> Result<Value, String> {
+    fn call_export_model(&self, args: &Map<String, Value>) -> Result<Value, ToolCallError> {
+        reject_unknown_keys(
+            args,
+            &["toc_path", "entry", "out_dir", "format", "preserve_path"],
+        )?;
         let toc_path = required_string(args, "toc_path")?;
         let target = required_entry_selector(args)?;
         let out_dir = required_string(args, "out_dir")?;
         let format = match optional_string(args, "format")? {
-            Some(s) => ModelExportFormat::from_str(&s)?,
+            Some(s) => parse_model_format_strict(&s)?,
             None => ModelExportFormat::All,
         };
         let preserve_path = optional_bool(args, "preserve_path")?.unwrap_or(false);
@@ -346,8 +577,8 @@ impl McpServer {
                 format,
                 preserve_path,
             )
-            .map_err(|e| e.to_string())?;
-        to_json_value(&report)
+            .map_err(|e| ToolCallError::Execution(e.to_string()))?;
+        Ok(to_json_value(&report)?)
     }
 
     fn log_err(&self, msg: &str) {
@@ -355,28 +586,78 @@ impl McpServer {
     }
 }
 
-fn handle_initialize(params: Option<&Value>) -> Value {
-    let requested = params
-        .and_then(Value::as_object)
-        .and_then(|o| o.get("protocolVersion"))
-        .and_then(Value::as_str);
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<LineRead> {
+    buf.clear();
+    let mut too_long = false;
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if available.is_empty() {
+            return if too_long {
+                Ok(LineRead::TooLong)
+            } else if buf.is_empty() {
+                Ok(LineRead::Eof)
+            } else {
+                Ok(LineRead::Line)
+            };
+        }
 
-    let negotiated = match requested {
-        Some(ver) if SUPPORTED_PROTOCOL_VERSIONS.contains(&ver) => ver,
-        _ => DEFAULT_PROTOCOL_VERSION,
-    };
+        if let Some(nl) = available.iter().position(|&b| b == b'\n') {
+            if !too_long {
+                let take = &available[..nl];
+                if buf.len().saturating_add(take.len()) > max_bytes {
+                    too_long = true;
+                    buf.clear();
+                } else {
+                    buf.extend_from_slice(take);
+                }
+            }
+            reader.consume(nl + 1);
+            return Ok(if too_long {
+                LineRead::TooLong
+            } else {
+                LineRead::Line
+            });
+        }
 
-    json!({
-        "protocolVersion": negotiated,
-        "capabilities": {
-            "tools": {}
-        },
-        "serverInfo": {
-            "name": SERVER_NAME,
-            "version": SERVER_VERSION
-        },
-        "instructions": "Inspect, search, extract and export Snowdrop .sdftoc/.sdfdata assets including textures, MMB models, skeletons and binary materials."
-    })
+        let len = available.len();
+        if !too_long {
+            if buf.len().saturating_add(len) > max_bytes {
+                too_long = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(available);
+            }
+        }
+        reader.consume(len);
+    }
+}
+
+fn trim_ascii_whitespace(bytes: &[u8]) -> &[u8] {
+    let start = bytes
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .rposition(|b| !b.is_ascii_whitespace())
+        .map_or(start, |i| i + 1);
+    &bytes[start..end]
+}
+
+fn is_valid_request_id(val: &Value) -> bool {
+    match val {
+        Value::String(_) => true,
+        Value::Number(n) => n.is_i64() || n.is_u64(),
+        _ => false,
+    }
 }
 
 fn ok_value(id: Value, result: Value) -> Value {
@@ -432,29 +713,43 @@ fn to_json_value<T: serde::Serialize>(value: &T) -> Result<Value, String> {
     serde_json::to_value(value).map_err(|e| format!("failed to serialize tool response: {e}"))
 }
 
-fn required_string(args: &Map<String, Value>, key: &str) -> Result<String, String> {
-    required_string_any(args, &[key])
-}
-
-fn required_string_any(args: &Map<String, Value>, keys: &[&str]) -> Result<String, String> {
-    for &key in keys {
-        if let Some(val) = args.get(key) {
-            let Some(s) = val.as_str() else {
-                return Err(format!("argument \"{key}\" must be a string"));
-            };
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                return Err(format!("argument \"{key}\" must not be empty"));
-            }
-            return Ok(trimmed.to_string());
+fn reject_unknown_keys(
+    args: &Map<String, Value>,
+    allowed: &[&str],
+) -> Result<(), ToolCallError> {
+    for key in args.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(ToolCallError::InvalidParams(format!(
+                "unknown argument \"{key}\""
+            )));
         }
     }
-    Err(format!("missing required argument \"{}\"", keys[0]))
+    Ok(())
 }
 
-fn optional_string(args: &Map<String, Value>, key: &str) -> Result<Option<String>, String> {
+fn required_string(args: &Map<String, Value>, key: &str) -> Result<String, ToolCallError> {
+    let Some(val) = args.get(key) else {
+        return Err(ToolCallError::InvalidParams(format!(
+            "missing required argument \"{key}\""
+        )));
+    };
+    let Some(s) = val.as_str() else {
+        return Err(ToolCallError::InvalidParams(format!(
+            "argument \"{key}\" must be a string"
+        )));
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Err(ToolCallError::InvalidParams(format!(
+            "argument \"{key}\" must not be empty"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn optional_string(args: &Map<String, Value>, key: &str) -> Result<Option<String>, ToolCallError> {
     match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
+        None => Ok(None),
         Some(Value::String(s)) => {
             let trimmed = s.trim();
             if trimmed.is_empty() {
@@ -463,58 +758,96 @@ fn optional_string(args: &Map<String, Value>, key: &str) -> Result<Option<String
                 Ok(Some(trimmed.to_string()))
             }
         }
-        Some(_) => Err(format!("argument \"{key}\" must be a string")),
+        Some(_) => Err(ToolCallError::InvalidParams(format!(
+            "argument \"{key}\" must be a string"
+        ))),
     }
 }
 
-fn optional_bool(args: &Map<String, Value>, key: &str) -> Result<Option<bool>, String> {
+fn optional_bool(args: &Map<String, Value>, key: &str) -> Result<Option<bool>, ToolCallError> {
     match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
+        None => Ok(None),
         Some(Value::Bool(b)) => Ok(Some(*b)),
-        Some(_) => Err(format!("argument \"{key}\" must be a boolean")),
+        Some(_) => Err(ToolCallError::InvalidParams(format!(
+            "argument \"{key}\" must be a boolean"
+        ))),
     }
 }
 
-fn optional_usize(args: &Map<String, Value>, key: &str) -> Result<Option<usize>, String> {
+fn optional_usize(args: &Map<String, Value>, key: &str) -> Result<Option<usize>, ToolCallError> {
     match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
+        None => Ok(None),
         Some(Value::Number(n)) => {
             let Some(v) = n.as_u64() else {
-                return Err(format!("argument \"{key}\" must be a non-negative integer"));
+                return Err(ToolCallError::InvalidParams(format!(
+                    "argument \"{key}\" must be a non-negative integer"
+                )));
             };
             usize::try_from(v)
                 .map(Some)
-                .map_err(|_| format!("argument \"{key}\" is out of range"))
+                .map_err(|_| ToolCallError::InvalidParams(format!("argument \"{key}\" is out of range")))
         }
-        Some(_) => Err(format!("argument \"{key}\" must be a non-negative integer")),
+        Some(_) => Err(ToolCallError::InvalidParams(format!(
+            "argument \"{key}\" must be a non-negative integer"
+        ))),
     }
 }
 
-fn required_entry_selector(args: &Map<String, Value>) -> Result<EntrySelector, String> {
-    for key in ["entry", "entry_path_or_id", "entry_path", "entry_id"] {
-        if let Some(val) = args.get(key) {
-            return match val {
-                Value::String(s) => {
-                    let trimmed = s.trim();
-                    if trimmed.is_empty() {
-                        Err(format!("argument \"{key}\" must not be empty"))
-                    } else {
-                        Ok(EntrySelector::parse(trimmed))
-                    }
-                }
-                Value::Number(n) => {
-                    let Some(id) = n.as_u64().and_then(|v| u32::try_from(v).ok()) else {
-                        return Err(format!("argument \"{key}\" must be a valid u32 entry ID"));
-                    };
-                    Ok(EntrySelector::Id(id))
-                }
-                _ => Err(format!(
-                    "argument \"{key}\" must be a virtual asset path string or numeric entry ID"
-                )),
-            };
-        }
+fn required_entry_selector(args: &Map<String, Value>) -> Result<EntrySelector, ToolCallError> {
+    let raw = required_string(args, "entry")?;
+    Ok(EntrySelector::parse(&raw))
+}
+
+fn parse_search_mode_strict(raw: &str) -> Result<SearchMode, ToolCallError> {
+    match raw {
+        "substring" => Ok(SearchMode::Substring),
+        "glob" => Ok(SearchMode::Glob),
+        "regex" => Ok(SearchMode::Regex),
+        other => Err(ToolCallError::InvalidParams(format!(
+            "invalid mode \"{other}\" (expected substring, glob or regex)"
+        ))),
     }
-    Err("missing required argument \"entry\"".to_string())
+}
+
+fn parse_asset_kind_strict(raw: &str) -> Result<AssetKind, ToolCallError> {
+    match raw {
+        "texture" => Ok(AssetKind::Texture),
+        "model" => Ok(AssetKind::Model),
+        "material" => Ok(AssetKind::Material),
+        "skeleton" => Ok(AssetKind::Skeleton),
+        "animation" => Ok(AssetKind::Animation),
+        "shader" => Ok(AssetKind::Shader),
+        "audio" => Ok(AssetKind::Audio),
+        "localization" => Ok(AssetKind::Localization),
+        "binary_data" => Ok(AssetKind::BinaryData),
+        "other" => Ok(AssetKind::Other),
+        other => Err(ToolCallError::InvalidParams(format!(
+            "invalid kind \"{other}\""
+        ))),
+    }
+}
+
+fn parse_texture_format_strict(raw: &str) -> Result<TextureExportFormat, ToolCallError> {
+    match raw {
+        "dds" => Ok(TextureExportFormat::Dds),
+        "png" => Ok(TextureExportFormat::Png),
+        "both" => Ok(TextureExportFormat::Both),
+        other => Err(ToolCallError::InvalidParams(format!(
+            "invalid texture format \"{other}\" (expected dds, png or both)"
+        ))),
+    }
+}
+
+fn parse_model_format_strict(raw: &str) -> Result<ModelExportFormat, ToolCallError> {
+    match raw {
+        "obj" => Ok(ModelExportFormat::Obj),
+        "gltf" => Ok(ModelExportFormat::Gltf),
+        "skeleton" => Ok(ModelExportFormat::Skeleton),
+        "all" => Ok(ModelExportFormat::All),
+        other => Err(ToolCallError::InvalidParams(format!(
+            "invalid model format \"{other}\" (expected obj, gltf, skeleton or all)"
+        ))),
+    }
 }
 
 fn tool_definitions() -> Vec<Value> {
@@ -530,7 +863,8 @@ fn tool_definitions() -> Vec<Value> {
                         "description": "Game root directory. Defaults to HUNTER_DEFAULT_GAME_DIR when set."
                     }
                 },
-                "required": []
+                "required": [],
+                "additionalProperties": false
             }
         }),
         json!({
@@ -544,7 +878,8 @@ fn tool_definitions() -> Vec<Value> {
                         "description": "Path to a .sdftoc file or a module directory containing one .sdftoc."
                     }
                 },
-                "required": ["toc_path"]
+                "required": ["toc_path"],
+                "additionalProperties": false
             }
         }),
         json!({
@@ -601,7 +936,8 @@ fn tool_definitions() -> Vec<Value> {
                         "description": "Maximum matched entries to return. Defaults to 50."
                     }
                 },
-                "required": []
+                "required": [],
+                "additionalProperties": false
             }
         }),
         json!({
@@ -619,7 +955,8 @@ fn tool_definitions() -> Vec<Value> {
                         "description": "Virtual asset path inside the TOC or numeric entry ID (for example 12345 or id:12345)."
                     }
                 },
-                "required": ["toc_path", "entry"]
+                "required": ["toc_path", "entry"],
+                "additionalProperties": false
             }
         }),
         json!({
@@ -645,7 +982,8 @@ fn tool_definitions() -> Vec<Value> {
                         "description": "Treat out_path as a directory preserving virtual subdirectories (true) or as a single output file (false)."
                     }
                 },
-                "required": ["toc_path", "entry", "out_path"]
+                "required": ["toc_path", "entry", "out_path"],
+                "additionalProperties": false
             }
         }),
         json!({
@@ -676,7 +1014,8 @@ fn tool_definitions() -> Vec<Value> {
                         "description": "Mirror the virtual asset directory layout inside out_dir. Defaults to false."
                     }
                 },
-                "required": ["toc_path", "entry", "out_dir"]
+                "required": ["toc_path", "entry", "out_dir"],
+                "additionalProperties": false
             }
         }),
         json!({
@@ -707,7 +1046,8 @@ fn tool_definitions() -> Vec<Value> {
                         "description": "Mirror the virtual asset directory layout inside out_dir. Defaults to false."
                     }
                 },
-                "required": ["toc_path", "entry", "out_dir"]
+                "required": ["toc_path", "entry", "out_dir"],
+                "additionalProperties": false
             }
         }),
     ]
@@ -1031,7 +1371,13 @@ pub fn register_mcp_config(options: &RegisterOptions) -> Result<RegisterReport, 
         &config_path,
         &format!(".tmp.{}.{seq}", std::process::id()),
     );
-    if let Err(source) = fs::write(&temp_path, formatted.as_bytes()) {
+    let write_res = (|| -> io::Result<()> {
+        let mut file = fs::File::create(&temp_path)?;
+        file.write_all(formatted.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(source) = write_res {
         let _ = fs::remove_file(&temp_path);
         return Err(RegisterError::Io {
             path: temp_path.display().to_string(),
@@ -1039,22 +1385,8 @@ pub fn register_mcp_config(options: &RegisterOptions) -> Result<RegisterReport, 
         });
     }
 
-    // On Windows fs::rename fails when the destination exists; remove it after copying .bak.
-    if config_exists {
-        if let Err(source) = fs::remove_file(&config_path) {
-            let _ = fs::remove_file(&temp_path);
-            return Err(RegisterError::Io {
-                path: config_display,
-                source,
-            });
-        }
-    }
-
-    if let Err(source) = fs::rename(&temp_path, &config_path) {
+    if let Err(source) = atomic_replace_file(&temp_path, &config_path) {
         let _ = fs::remove_file(&temp_path);
-        if let Some(bak) = &backup_path {
-            let _ = fs::copy(bak, &config_path);
-        }
         return Err(RegisterError::Io {
             path: config_display,
             source,
@@ -1260,5 +1592,38 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, RegisterError::InvalidServersField(_)));
         assert_eq!(fs::read(&config_path).unwrap(), b"{\"mcpServers\": 123}");
+    }
+
+    #[test]
+    fn atomic_replace_preserves_target_when_source_is_missing() {
+        let dir = TempDirGuard::new("atomic");
+        let target = dir.path().join("mcp_config.json");
+        let missing_src = dir.path().join("does_not_exist.tmp");
+        let original = b"{\"mcpServers\":{\"keep\":{}}}\n";
+        fs::write(&target, original).unwrap();
+
+        let err = atomic_replace_file(&missing_src, &target).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(fs::read(&target).unwrap(), original);
+    }
+
+    #[test]
+    fn bounded_line_reader_resyncs_after_oversized_line() {
+        let mut input = Vec::new();
+        input.extend(std::iter::repeat_n(b'x', 128));
+        input.push(b'\n');
+        input.extend_from_slice(b"{\"ok\":true}\n");
+        let mut reader = io::Cursor::new(input);
+        let mut buf = Vec::new();
+
+        assert!(matches!(
+            read_bounded_line(&mut reader, &mut buf, 32).unwrap(),
+            LineRead::TooLong
+        ));
+        assert!(matches!(
+            read_bounded_line(&mut reader, &mut buf, 32).unwrap(),
+            LineRead::Line
+        ));
+        assert_eq!(buf, b"{\"ok\":true}");
     }
 }

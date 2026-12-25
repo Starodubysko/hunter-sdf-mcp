@@ -129,6 +129,9 @@ fn run(args: &[String]) -> Result<(), CliError> {
     }
 
     let mut config = ServiceConfig::from_env().with_disk_cache(global.disk_cache);
+    if !global.disk_cache {
+        config = config.with_memory_cache_capacity(0);
+    }
     if let Some(dir) = global.game_dir {
         config = config.with_default_game_dir(dir);
     }

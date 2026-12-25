@@ -3,12 +3,14 @@ use std::fs;
 use std::io::{BufRead, BufReader, BufWriter, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use serde_json::{json, Value};
+
+static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 struct TempDirGuard {
     path: PathBuf,
@@ -16,11 +18,9 @@ struct TempDirGuard {
 
 impl TempDirGuard {
     fn new(prefix: &str) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock after epoch")
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("{prefix}_{}_{nanos}", std::process::id()));
+        let seq = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("{prefix}_{}_{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("create temp test directory");
         Self { path }
     }
@@ -218,7 +218,7 @@ fn build_synthetic_stf2_rgba8(width: u32, height: u32) -> Vec<u8> {
 
 fn build_synthetic_bv2_material() -> Vec<u8> {
     let strings = ["shaderFile", "snowdrop/shaders/demo.mshader", "AlphaTest"];
-    let ints = [0i32, 2, (0 << 3) | 2, (2 << 3) | 2, (1 << 3) | 2, (2 << 2) | 3];
+    let ints = [0i32, 2, 2, (2 << 3) | 2, (1 << 3) | 2, (2 << 2) | 3];
 
     let mut out = Vec::new();
     out.extend_from_slice(b"\xffBV2");
@@ -574,4 +574,132 @@ fn stdio_mcp_live_game_smoke() {
 
     let stderr = client.shutdown();
     assert!(stderr.is_empty(), "expected clean stderr, got: {stderr}");
+}
+
+impl McpProcess {
+    fn send_raw_bytes(&mut self, bytes: &[u8]) -> Value {
+        let stdin = self.stdin.as_mut().expect("stdin still open");
+        stdin.write_all(bytes).expect("write raw MCP bytes");
+        stdin.flush().expect("flush raw MCP bytes");
+        let mut line = String::new();
+        let n = self.stdout.read_line(&mut line).expect("read MCP stdout line");
+        assert!(n > 0, "MCP server closed stdout unexpectedly");
+        serde_json::from_str(line.trim()).expect("valid JSON-RPC response")
+    }
+}
+
+#[test]
+fn stdio_mcp_protocol_validation_batching_and_invalid_utf8() {
+    let cache_dir = TempDirGuard::new("hunter_mcp_proto_cache");
+    let mut client = McpProcess::spawn(&[], cache_dir.path());
+
+    // Request validation (Issue 16).
+    let bool_id = client.send_raw_bytes(b"{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"ping\"}\n");
+    assert_eq!(bool_id["error"]["code"], -32600);
+    assert_eq!(bool_id["id"], Value::Null);
+
+    let empty_obj = client.send_raw_bytes(b"{}\n");
+    assert_eq!(empty_obj["error"]["code"], -32600);
+    assert_eq!(empty_obj["id"], Value::Null);
+
+    let bad_init = client.request("initialize", None);
+    assert_eq!(bad_init["error"]["code"], -32602);
+
+    let bad_ping = client.request("ping", Some(json!(true)));
+    assert_eq!(bad_ping["error"]["code"], -32602);
+
+    // Invalid UTF-8 line returns -32700 and server stays alive for subsequent ping.
+    let bad_utf8 = client.send_raw_bytes(b"\xff\xfe\n");
+    assert_eq!(bad_utf8["error"]["code"], -32700);
+    let after_utf8 = client.request("ping", None);
+    assert_eq!(after_utf8["result"], json!({}));
+
+    // Batching on 2025-03-26 (Issue 15).
+    let init_2025_03 = client.request(
+        "initialize",
+        Some(json!({
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": { "name": "proto-test", "version": "1.0" }
+        })),
+    );
+    assert_eq!(init_2025_03["result"]["protocolVersion"], "2025-03-26");
+
+    let batch = client.send_raw_bytes(
+        b"[{\"jsonrpc\":\"2.0\",\"id\":101,\"method\":\"ping\"},{\"jsonrpc\":\"2.0\",\"id\":102,\"method\":\"ping\"}]\n",
+    );
+    let arr = batch.as_array().expect("batch response array");
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[0]["id"], 101);
+    assert_eq!(arr[1]["id"], 102);
+
+    let empty_batch = client.send_raw_bytes(b"[]\n");
+    assert_eq!(empty_batch["error"]["code"], -32600);
+
+    // Tool schema validation (Issue 17).
+    let num_entry = client.request(
+        "tools/call",
+        Some(json!({
+            "name": "hunter_inspect",
+            "arguments": { "toc_path": "x.sdftoc", "entry": 42 }
+        })),
+    );
+    assert_eq!(num_entry["error"]["code"], -32602);
+
+    let null_limit = client.request(
+        "tools/call",
+        Some(json!({
+            "name": "hunter_search",
+            "arguments": { "limit": null }
+        })),
+    );
+    assert_eq!(null_limit["error"]["code"], -32602);
+
+    let alias_mode = client.request(
+        "tools/call",
+        Some(json!({
+            "name": "hunter_search",
+            "arguments": { "mode": "sub" }
+        })),
+    );
+    assert_eq!(alias_mode["error"]["code"], -32602);
+
+    let alias_tex_fmt = client.request(
+        "tools/call",
+        Some(json!({
+            "name": "hunter_export_texture",
+            "arguments": { "toc_path": "x.sdftoc", "entry": "a.dds", "out_dir": "out", "format": "all" }
+        })),
+    );
+    assert_eq!(alias_tex_fmt["error"]["code"], -32602);
+
+    let array_args = client.request(
+        "tools/call",
+        Some(json!({
+            "name": "hunter_discover_tocs",
+            "arguments": []
+        })),
+    );
+    assert_eq!(array_args["error"]["code"], -32602);
+
+    // Batching rejected after negotiating 2025-06-18.
+    let init_2025_06 = client.request(
+        "initialize",
+        Some(json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "proto-test", "version": "1.0" }
+        })),
+    );
+    assert_eq!(init_2025_06["result"]["protocolVersion"], "2025-06-18");
+    let rejected_batch = client.send_raw_bytes(
+        b"[{\"jsonrpc\":\"2.0\",\"id\":201,\"method\":\"ping\"},{\"jsonrpc\":\"2.0\",\"id\":202,\"method\":\"ping\"}]\n",
+    );
+    assert_eq!(rejected_batch["error"]["code"], -32600);
+
+    let stderr = client.shutdown();
+    assert!(
+        stderr.contains("invalid UTF-8 line"),
+        "expected invalid UTF-8 diagnostic on stderr, got: {stderr}"
+    );
 }

@@ -10,6 +10,40 @@ const MAGIC_BV2: [u8; 4] = *b"\xffBV2";
 const MAGIC_BVM: [u8; 4] = *b"\xffBVM";
 const BV2_SUPPORTED_VERSION: u32 = 4;
 const MAX_MATERIALIZED_NODES: usize = 1_000_000;
+const MAX_MATERIALIZED_BYTES: usize = 64 * 1024 * 1024;
+const MAX_NESTING_DEPTH: usize = 64;
+const NODE_BASE_BYTES: usize = std::mem::size_of::<BinaryValueNode>();
+
+#[derive(Default)]
+struct MaterializeBudget {
+    nodes: usize,
+    bytes: usize,
+}
+
+impl MaterializeBudget {
+    fn charge(&mut self, nodes: usize, bytes: usize) -> Result<(), FormatError> {
+        self.nodes = self.nodes.saturating_add(nodes);
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.nodes > MAX_MATERIALIZED_NODES {
+            return Err(FormatError::InvalidData(
+                "binary value node budget exceeded".to_string(),
+            ));
+        }
+        if self.bytes > MAX_MATERIALIZED_BYTES {
+            return Err(FormatError::InvalidData(
+                "binary value memory budget exceeded".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+struct Bv2NodeEntry {
+    node: BinaryValueNode,
+    nodes: usize,
+    bytes: usize,
+    depth: usize,
+}
 
 /// Binary values container variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -425,33 +459,22 @@ fn parse_bv2(data: &[u8]) -> Result<(u32, BinaryValueNode), FormatError> {
             available: cur.remaining(),
         });
     }
-    let mut nodes: Vec<(BinaryValueNode, usize)> = Vec::with_capacity(node_count);
+    let mut nodes: Vec<Bv2NodeEntry> = Vec::with_capacity(node_count);
     let mut ipos: usize = 0;
-    let mut materialized = 0usize;
+    let mut budget = MaterializeBudget::default();
 
     for _ in 0..node_count {
         let raw_tag = cur.read_bv2_uvarint("BV2 node tag")?;
         let tag = raw_tag >> 1;
-        let (node, weight) =
-            decode_bv2_node(tag, &ints, &mut ipos, &strings, &nodes, &mut materialized)?;
-        nodes.push((node, weight));
+        let entry = decode_bv2_node(tag, &ints, &mut ipos, &strings, &nodes, &mut budget)?;
+        nodes.push(entry);
     }
 
     let root = nodes
         .pop()
-        .map(|(node, _)| node)
+        .map(|entry| entry.node)
         .unwrap_or(BinaryValueNode::Null);
     Ok((version, root))
-}
-
-fn charge_budget(materialized: &mut usize, amount: usize) -> Result<(), FormatError> {
-    *materialized = materialized.saturating_add(amount);
-    if *materialized > MAX_MATERIALIZED_NODES {
-        return Err(FormatError::InvalidData(
-            "binary value node budget exceeded".to_string(),
-        ));
-    }
-    Ok(())
 }
 
 fn decode_bv2_node(
@@ -459,9 +482,9 @@ fn decode_bv2_node(
     ints: &[i32],
     ipos: &mut usize,
     strings: &[String],
-    nodes: &[(BinaryValueNode, usize)],
-    materialized: &mut usize,
-) -> Result<(BinaryValueNode, usize), FormatError> {
+    nodes: &[Bv2NodeEntry],
+    budget: &mut MaterializeBudget,
+) -> Result<Bv2NodeEntry, FormatError> {
     let take_i32 = |pos: &mut usize| -> Result<i32, FormatError> {
         let val = *ints.get(*pos).ok_or(FormatError::Truncated {
             context: "BV2 int pool",
@@ -472,7 +495,7 @@ fn decode_bv2_node(
         Ok(val)
     };
 
-    charge_budget(materialized, 1)?;
+    budget.charge(1, NODE_BASE_BYTES)?;
     match tag {
         0 => {
             let arr_len_raw = take_i32(ipos)?;
@@ -492,95 +515,151 @@ fn decode_bv2_node(
                 });
             }
 
-            let mut weight = 1usize;
+            let mut total_nodes = 1usize;
+            let mut total_bytes = NODE_BASE_BYTES;
+            let mut max_child_depth = 0usize;
+
             let mut arr = Vec::with_capacity(arr_len);
             for _ in 0..arr_len {
-                let (item, w) = resolve_bv2_ref(take_i32(ipos)?, strings, nodes, materialized)?;
-                weight = weight.saturating_add(w);
-                arr.push(item);
+                let item = resolve_bv2_ref(take_i32(ipos)?, strings, nodes, budget)?;
+                total_nodes = total_nodes.saturating_add(item.nodes);
+                total_bytes = total_bytes.saturating_add(item.bytes);
+                max_child_depth = max_child_depth.max(item.depth);
+                arr.push(item.node);
             }
 
             let mut keys = Vec::with_capacity(map_len);
             for _ in 0..map_len {
-                let (key, _) = resolve_bv2_ref(take_i32(ipos)?, strings, nodes, materialized)?;
-                keys.push(key);
+                let key = resolve_bv2_ref(take_i32(ipos)?, strings, nodes, budget)?;
+                let key_str = key.node.to_map_key();
+                let key_bytes = key_str.len();
+                budget.charge(0, key_bytes)?;
+                total_nodes = total_nodes.saturating_add(key.nodes);
+                total_bytes = total_bytes
+                    .saturating_add(key.bytes)
+                    .saturating_add(key_bytes);
+                max_child_depth = max_child_depth.max(key.depth);
+                keys.push(key_str);
             }
 
             let mut map = BTreeMap::new();
-            for key_node in keys {
-                let (val_node, w) =
-                    resolve_bv2_ref(take_i32(ipos)?, strings, nodes, materialized)?;
-                weight = weight.saturating_add(w);
-                map.insert(key_node.to_map_key(), val_node);
+            for key_str in keys {
+                let val = resolve_bv2_ref(take_i32(ipos)?, strings, nodes, budget)?;
+                total_nodes = total_nodes.saturating_add(val.nodes);
+                total_bytes = total_bytes.saturating_add(val.bytes);
+                max_child_depth = max_child_depth.max(val.depth);
+                map.insert(key_str, val.node);
             }
 
-            Ok((collapse_table_node(arr, map), weight))
+            let depth = max_child_depth.saturating_add(1);
+            if depth > MAX_NESTING_DEPTH {
+                return Err(FormatError::InvalidData(
+                    "BV2 nesting depth exceeded limit".to_string(),
+                ));
+            }
+            Ok(Bv2NodeEntry {
+                node: collapse_table_node(arr, map),
+                nodes: total_nodes,
+                bytes: total_bytes,
+                depth,
+            })
         }
-        1 => Ok((BinaryValueNode::Int(take_i32(ipos)? as i64), 1)),
+        1 => Ok(Bv2NodeEntry {
+            node: BinaryValueNode::Int(take_i32(ipos)? as i64),
+            nodes: 1,
+            bytes: NODE_BASE_BYTES,
+            depth: 0,
+        }),
         2 => {
             let a = take_i32(ipos)? as u32;
             let b = take_i32(ipos)? as u32;
-            Ok((BinaryValueNode::U32Pair([a, b]), 1))
+            Ok(Bv2NodeEntry {
+                node: BinaryValueNode::U32Pair([a, b]),
+                nodes: 1,
+                bytes: NODE_BASE_BYTES,
+                depth: 0,
+            })
         }
-        3 => Ok((BinaryValueNode::Bool(take_i32(ipos)? > 0), 1)),
-        4 => Ok((
-            BinaryValueNode::Float(f32::from_bits(take_i32(ipos)? as u32) as f64),
-            1,
-        )),
-        5 | 13 => Ok((
-            BinaryValueNode::Vec4([
+        3 => Ok(Bv2NodeEntry {
+            node: BinaryValueNode::Bool(take_i32(ipos)? > 0),
+            nodes: 1,
+            bytes: NODE_BASE_BYTES,
+            depth: 0,
+        }),
+        4 => Ok(Bv2NodeEntry {
+            node: BinaryValueNode::Float(f32::from_bits(take_i32(ipos)? as u32) as f64),
+            nodes: 1,
+            bytes: NODE_BASE_BYTES,
+            depth: 0,
+        }),
+        5 | 13 => Ok(Bv2NodeEntry {
+            node: BinaryValueNode::Vec4([
                 f32::from_bits(take_i32(ipos)? as u32),
                 f32::from_bits(take_i32(ipos)? as u32),
                 f32::from_bits(take_i32(ipos)? as u32),
                 f32::from_bits(take_i32(ipos)? as u32),
             ]),
-            1,
-        )),
-        6 => Ok((
-            BinaryValueNode::Vec4([
+            nodes: 1,
+            bytes: NODE_BASE_BYTES,
+            depth: 0,
+        }),
+        6 => Ok(Bv2NodeEntry {
+            node: BinaryValueNode::Vec4([
                 take_i32(ipos)? as f32,
                 take_i32(ipos)? as f32,
                 take_i32(ipos)? as f32,
                 take_i32(ipos)? as f32,
             ]),
-            1,
-        )),
-        7 => Ok((
-            BinaryValueNode::Vec3([
+            nodes: 1,
+            bytes: NODE_BASE_BYTES,
+            depth: 0,
+        }),
+        7 => Ok(Bv2NodeEntry {
+            node: BinaryValueNode::Vec3([
                 f32::from_bits(take_i32(ipos)? as u32),
                 f32::from_bits(take_i32(ipos)? as u32),
                 f32::from_bits(take_i32(ipos)? as u32),
             ]),
-            1,
-        )),
-        8 => Ok((
-            BinaryValueNode::Vec3([
+            nodes: 1,
+            bytes: NODE_BASE_BYTES,
+            depth: 0,
+        }),
+        8 => Ok(Bv2NodeEntry {
+            node: BinaryValueNode::Vec3([
                 take_i32(ipos)? as f32,
                 take_i32(ipos)? as f32,
                 take_i32(ipos)? as f32,
             ]),
-            1,
-        )),
-        9 => Ok((
-            BinaryValueNode::Vec2([
+            nodes: 1,
+            bytes: NODE_BASE_BYTES,
+            depth: 0,
+        }),
+        9 => Ok(Bv2NodeEntry {
+            node: BinaryValueNode::Vec2([
                 f32::from_bits(take_i32(ipos)? as u32),
                 f32::from_bits(take_i32(ipos)? as u32),
             ]),
-            1,
-        )),
-        10 => Ok((
-            BinaryValueNode::Vec2([take_i32(ipos)? as f32, take_i32(ipos)? as f32]),
-            1,
-        )),
-        11 | 12 => Ok((
-            BinaryValueNode::Ivec4([
+            nodes: 1,
+            bytes: NODE_BASE_BYTES,
+            depth: 0,
+        }),
+        10 => Ok(Bv2NodeEntry {
+            node: BinaryValueNode::Vec2([take_i32(ipos)? as f32, take_i32(ipos)? as f32]),
+            nodes: 1,
+            bytes: NODE_BASE_BYTES,
+            depth: 0,
+        }),
+        11 | 12 => Ok(Bv2NodeEntry {
+            node: BinaryValueNode::Ivec4([
                 take_i32(ipos)?,
                 take_i32(ipos)?,
                 take_i32(ipos)?,
                 take_i32(ipos)?,
             ]),
-            1,
-        )),
+            nodes: 1,
+            bytes: NODE_BASE_BYTES,
+            depth: 0,
+        }),
         _ => Err(FormatError::UnsupportedFormat(format!(
             "unsupported BV2 node tag {tag}"
         ))),
@@ -590,16 +669,21 @@ fn decode_bv2_node(
 fn resolve_bv2_ref(
     raw: i32,
     strings: &[String],
-    nodes: &[(BinaryValueNode, usize)],
-    materialized: &mut usize,
-) -> Result<(BinaryValueNode, usize), FormatError> {
+    nodes: &[Bv2NodeEntry],
+    budget: &mut MaterializeBudget,
+) -> Result<Bv2NodeEntry, FormatError> {
     match raw & 3 {
         0 => {
-            charge_budget(materialized, 1)?;
-            Ok((BinaryValueNode::Int((raw >> 2) as i64), 1))
+            budget.charge(1, NODE_BASE_BYTES)?;
+            Ok(Bv2NodeEntry {
+                node: BinaryValueNode::Int((raw >> 2) as i64),
+                nodes: 1,
+                bytes: NODE_BASE_BYTES,
+                depth: 0,
+            })
         }
         1 => {
-            charge_budget(materialized, 1)?;
+            budget.charge(1, NODE_BASE_BYTES)?;
             // Inline 30-bit float restores exponent bias by +/- 0x30000000 around sign.
             let shifted = raw >> 2;
             let bits = if shifted >= 0 {
@@ -607,40 +691,71 @@ fn resolve_bv2_ref(
             } else {
                 shifted.wrapping_sub(0x3000_0000) as u32
             };
-            Ok((BinaryValueNode::Float(f32::from_bits(bits) as f64), 1))
+            Ok(Bv2NodeEntry {
+                node: BinaryValueNode::Float(f32::from_bits(bits) as f64),
+                nodes: 1,
+                bytes: NODE_BASE_BYTES,
+                depth: 0,
+            })
         }
         2 => {
-            charge_budget(materialized, 1)?;
             let idx = usize::try_from(raw >> 3).map_err(|_| {
                 FormatError::InvalidData(format!("negative BV2 string index {}", raw >> 3))
             })?;
             let s = strings.get(idx).ok_or_else(|| {
                 FormatError::InvalidData(format!("BV2 string index {idx} out of bounds"))
             })?;
-            Ok((BinaryValueNode::String(s.clone()), 1))
+            let byte_cost = NODE_BASE_BYTES.saturating_add(s.len());
+            budget.charge(1, byte_cost)?;
+            Ok(Bv2NodeEntry {
+                node: BinaryValueNode::String(s.clone()),
+                nodes: 1,
+                bytes: byte_cost,
+                depth: 0,
+            })
         }
         _ => {
             let code = raw >> 2;
             match code {
                 0 => {
-                    charge_budget(materialized, 1)?;
-                    Ok((BinaryValueNode::Null, 1))
+                    budget.charge(1, NODE_BASE_BYTES)?;
+                    Ok(Bv2NodeEntry {
+                        node: BinaryValueNode::Null,
+                        nodes: 1,
+                        bytes: NODE_BASE_BYTES,
+                        depth: 0,
+                    })
                 }
                 1 => {
-                    charge_budget(materialized, 1)?;
-                    Ok((BinaryValueNode::Bool(false), 1))
+                    budget.charge(1, NODE_BASE_BYTES)?;
+                    Ok(Bv2NodeEntry {
+                        node: BinaryValueNode::Bool(false),
+                        nodes: 1,
+                        bytes: NODE_BASE_BYTES,
+                        depth: 0,
+                    })
                 }
                 2 => {
-                    charge_budget(materialized, 1)?;
-                    Ok((BinaryValueNode::Bool(true), 1))
+                    budget.charge(1, NODE_BASE_BYTES)?;
+                    Ok(Bv2NodeEntry {
+                        node: BinaryValueNode::Bool(true),
+                        nodes: 1,
+                        bytes: NODE_BASE_BYTES,
+                        depth: 0,
+                    })
                 }
                 n if n >= 3 => {
                     let idx = (n - 3) as usize;
-                    let (node, weight) = nodes.get(idx).ok_or_else(|| {
+                    let entry = nodes.get(idx).ok_or_else(|| {
                         FormatError::InvalidData(format!("BV2 node index {idx} out of bounds"))
                     })?;
-                    charge_budget(materialized, *weight)?;
-                    Ok((node.clone(), *weight))
+                    budget.charge(entry.nodes, entry.bytes)?;
+                    Ok(Bv2NodeEntry {
+                        node: entry.node.clone(),
+                        nodes: entry.nodes,
+                        bytes: entry.bytes,
+                        depth: entry.depth,
+                    })
                 }
                 _ => Err(FormatError::InvalidData(format!(
                     "negative BV2 node reference code {code}"
@@ -668,10 +783,10 @@ fn parse_bvm(data: &[u8]) -> Result<BinaryValueNode, FormatError> {
     }
 
     let mut last = BinaryValueNode::Null;
-    let mut materialized = 0usize;
+    let mut budget = MaterializeBudget::default();
     while cur.remaining() > 0 {
         let tag = cur.read_bvm_uvarint("BVM root tag")?;
-        last = decode_bvm_node(tag, &mut cur, &strings, 0, &mut materialized)?;
+        last = decode_bvm_node(tag, &mut cur, &strings, 0, &mut budget)?;
     }
     Ok(last)
 }
@@ -681,14 +796,14 @@ fn decode_bvm_node(
     cur: &mut Cursor<'_>,
     strings: &[String],
     depth: usize,
-    materialized: &mut usize,
+    budget: &mut MaterializeBudget,
 ) -> Result<BinaryValueNode, FormatError> {
-    if depth > 64 {
+    if depth > MAX_NESTING_DEPTH {
         return Err(FormatError::InvalidData(
             "BVM nesting depth exceeded limit".to_string(),
         ));
     }
-    charge_budget(materialized, 1)?;
+    budget.charge(1, NODE_BASE_BYTES)?;
     match tag {
         0 => Ok(BinaryValueNode::Null),
         1 => {
@@ -714,19 +829,19 @@ fn decode_bvm_node(
                     cur,
                     strings,
                     depth + 1,
-                    materialized,
+                    budget,
                 )?);
             }
 
             let mut map = BTreeMap::new();
             for _ in 0..map_len {
                 let key_tag = cur.read_bvm_uvarint("BVM map key tag")?;
-                let key_node =
-                    decode_bvm_node(key_tag, cur, strings, depth + 1, materialized)?;
+                let key_node = decode_bvm_node(key_tag, cur, strings, depth + 1, budget)?;
+                let key_str = key_node.to_map_key();
+                budget.charge(0, key_str.len())?;
                 let val_tag = cur.read_bvm_uvarint("BVM map val tag")?;
-                let val_node =
-                    decode_bvm_node(val_tag, cur, strings, depth + 1, materialized)?;
-                map.insert(key_node.to_map_key(), val_node);
+                let val_node = decode_bvm_node(val_tag, cur, strings, depth + 1, budget)?;
+                map.insert(key_str, val_node);
             }
             Ok(collapse_table_node(arr, map))
         }
@@ -774,6 +889,7 @@ fn decode_bvm_node(
             let s = strings.get(idx).ok_or_else(|| {
                 FormatError::InvalidData(format!("BVM string index {idx} out of bounds"))
             })?;
+            budget.charge(0, s.len())?;
             Ok(BinaryValueNode::String(s.clone()))
         }
         15 | 16 => Ok(BinaryValueNode::Ivec4([

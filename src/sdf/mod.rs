@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 pub use index::{IndexError, SearchQuery, SearchResult};
-pub use reader::{discover_tocs, AssetPayload, ReaderError};
+pub use reader::{discover_tocs, AssetPayload, ReaderError, DEFAULT_MAX_ENTRY_BYTES};
 pub use toc::{AssetKind, ChunkPages, SdfChunk, SdfEntry, SdfTocHeader, TocError};
 
 use crate::decompress::{DecompressError, KeyRing};
@@ -47,6 +47,7 @@ pub struct ArchiveOptions {
     keyfile_path: Option<PathBuf>,
     use_disk_cache: bool,
     cache_dir: Option<PathBuf>,
+    max_entry_bytes: usize,
 }
 
 impl Default for ArchiveOptions {
@@ -56,6 +57,7 @@ impl Default for ArchiveOptions {
             keyfile_path: None,
             use_disk_cache: true,
             cache_dir: None,
+            max_entry_bytes: DEFAULT_MAX_ENTRY_BYTES,
         }
     }
 }
@@ -90,6 +92,12 @@ impl ArchiveOptions {
         self
     }
 
+    /// Sets the maximum uncompressed byte budget for extracting a single archive entry.
+    pub fn with_max_entry_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_entry_bytes = max_bytes;
+        self
+    }
+
     pub fn oodle_dll_path(&self) -> Option<&Path> {
         self.oodle_dll_path.as_deref()
     }
@@ -104,6 +112,10 @@ impl ArchiveOptions {
 
     pub fn cache_dir(&self) -> Option<&Path> {
         self.cache_dir.as_deref()
+    }
+
+    pub fn max_entry_bytes(&self) -> usize {
+        self.max_entry_bytes
     }
 }
 
@@ -177,6 +189,7 @@ impl SdfArchive {
                     options.oodle_dll_path().map(Path::to_path_buf),
                     options.keyfile_path().map(Path::to_path_buf),
                     explicit_keys,
+                    options.max_entry_bytes(),
                 );
                 return Ok(Self {
                     toc_path,
@@ -214,6 +227,7 @@ impl SdfArchive {
             options.oodle_dll_path().map(Path::to_path_buf),
             options.keyfile_path().map(Path::to_path_buf),
             loaded_keys,
+            options.max_entry_bytes(),
         );
 
         Ok(Self {
@@ -329,7 +343,16 @@ impl SdfArchive {
 
     /// Extracts and assembles raw Snowdrop asset bytes for a known `SdfEntry`.
     pub fn read_entry_raw(&self, entry: &SdfEntry) -> Result<Vec<u8>, SdfError> {
-        Ok(self.read_entry_payload(entry)?.into_bytes())
+        Ok(self
+            .reader
+            .read_entry_bytes(entry, &self.header, &self.dds_headers)?)
+    }
+
+    /// Reads at most `max_bytes` from the start of an assembled Snowdrop entry.
+    pub fn read_entry_prefix(&self, entry: &SdfEntry, max_bytes: usize) -> Result<Vec<u8>, SdfError> {
+        Ok(self
+            .reader
+            .read_entry_prefix(entry, &self.header, &self.dds_headers, max_bytes)?)
     }
 
     /// Extracts and preserves separate embedded header and chunk buffers for a known `SdfEntry`.

@@ -582,7 +582,7 @@ impl OodleDecoder {
         }
 
         // SAFETY: `module` is non-null and symbol name is NUL-terminated ASCII.
-        let proc_ptr = unsafe { GetProcAddress(module, b"OodleLZ_Decompress\0".as_ptr()) };
+        let proc_ptr = unsafe { GetProcAddress(module, c"OodleLZ_Decompress".as_ptr().cast::<u8>()) };
         if proc_ptr.is_null() {
             // SAFETY: Reads error code before releasing `module`.
             let code = unsafe { GetLastError() };
@@ -971,7 +971,7 @@ fn decrypt_xtea_des_pcbc(buf: &mut [u8], xtea_key: &[u32; 4], key8: &[u8; 8], iv
 
     let des = Des::new(key8.into());
     let mut prev = u64::from_le_bytes(*iv8);
-    for chunk in buf[..aligned_len].chunks_exact_mut(8) {
+    for chunk in buf[..aligned_len].as_chunks_mut::<8>().0 {
         let c_bytes: [u8; 8] = [
             chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
         ];
@@ -1114,8 +1114,8 @@ mod tests {
         let aligned_len = buf.len() & !7;
         let des = Des::new(&des_key.into());
         let mut prev = u64::from_le_bytes(des_iv);
-        for chunk in buf[..aligned_len].chunks_exact_mut(8) {
-            let p_val = u64::from_le_bytes(chunk.try_into().unwrap());
+        for chunk in buf[..aligned_len].as_chunks_mut::<8>().0 {
+            let p_val = u64::from_le_bytes(*chunk);
             let mut block = GenericArray::from((p_val ^ prev).to_le_bytes());
             des.encrypt_block(&mut block);
             let c_bytes: [u8; 8] = block.into();
@@ -1212,7 +1212,7 @@ mod tests {
 
         // SAFETY: `decoder.handle.module` is a valid loaded `oo2core_9_win64.dll`.
         let comp_sym =
-            unsafe { GetProcAddress(decoder.handle.module, b"OodleLZ_Compress\0".as_ptr()) };
+            unsafe { GetProcAddress(decoder.handle.module, c"OodleLZ_Compress".as_ptr().cast::<u8>()) };
         assert!(!comp_sym.is_null());
         // SAFETY: `comp_sym` is `OodleLZ_Compress`.
         let compress: OodleCompressFn =
